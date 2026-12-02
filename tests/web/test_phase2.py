@@ -42,9 +42,42 @@ class TestTools:
         assert response.headers["X-Contract-Version"] == "1"
         tools = response.json()["tools"]
         names = {t["tool"] for t in tools}
-        assert {"semgrep", "gitleaks", "spotbugs", "owasp-dependency-check"} <= names
+        assert names == {
+            "native-hunt",
+            "semgrep",
+            "gitleaks",
+            "trivy",
+            "owasp-dependency-check",
+            "codeql",
+        }
+        assert response.json()["profiles"] == {
+            "fast": ["native-hunt", "semgrep", "gitleaks"],
+            "full": ["native-hunt", "semgrep", "gitleaks", "trivy", "owasp-dependency-check"],
+        }
+        assert next(item for item in tools if item["tool"] == "native-hunt")["available"] is True
         for item in tools:
             assert set(item) >= {"tool", "binary", "available", "path", "hint"}
+
+    def test_container_scanners_count_when_image_present(self, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        # Full scans can run Dependency-Check in the scanner image.
+        from vulnscan.scanners import platform
+        from vulnscan.web import phase2
+
+        monkeypatch.setattr(
+            platform, "which", lambda b: "/usr/bin/docker" if b == "docker" else None
+        )
+        monkeypatch.setattr(phase2, "_scanner_image_present", lambda: True)
+        tools = {t["tool"]: t for t in phase2.probe_tools()}
+        dependency_check = tools["owasp-dependency-check"]
+        assert dependency_check["available"] is True
+        assert dependency_check["path"] == "docker:devsecops-agent-scanners:0.2.0"
+        assert "full profile" in dependency_check["hint"]
+        assert tools["trivy"]["available"] is False
+        assert tools["gitleaks"]["available"] is False
+
+        monkeypatch.setattr(phase2, "_scanner_image_present", lambda: False)
+        tools = {t["tool"]: t for t in phase2.probe_tools()}
+        assert tools["owasp-dependency-check"]["available"] is False
 
 
 class TestSettings:
@@ -98,6 +131,24 @@ class TestKeys:
         )
         assert response.status_code == 422
 
+    def test_put_rejects_contract_invalid_id_without_storing_key(  # type: ignore[no-untyped-def]
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        client = _client(tmp_path, monkeypatch)
+        headers = _csrf(client)
+        for profile in ("deepseek_test", "9lives"):
+            response = client.put(
+                f"/api/settings/keys/{profile}", json={"api_key": FAKE_KEY}, headers=headers
+            )
+            assert response.status_code == 422
+            assert "lowercase letters, digits or hyphens" in response.json()["detail"]
+            assert FAKE_KEY not in response.text
+        env = tmp_path / ".env"
+        assert not env.exists() or FAKE_KEY not in env.read_text(encoding="utf-8")
+        assert (
+            client.post("/api/settings/keys/deepseek_test/test", headers=headers).status_code == 422
+        )
+
     def test_put_key_only_preserves_headers(self, tmp_path: Path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
         from vulnscan.providers.profile_store import load_profile
 
@@ -148,12 +199,64 @@ class TestKeys:
 
 
 class TestUsage:
-    def test_budget_ceiling(self, tmp_path: Path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    def test_reports_tokens_without_cost(self, tmp_path: Path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
         client = _client(tmp_path, monkeypatch)
         body = client.get("/api/usage").json()
-        assert body["total_budget"] == 50.0
-        assert body["total_spent"] == 0.0
-        assert body["available"] == 50.0
+        assert body["total_tokens"] is None  # no runs: unavailable, not zero
+        assert not {"total_budget", "total_spent", "available", "by_provider"} & body.keys()
+
+    def test_aggregate_usage_sums_reported_tokens(self) -> None:
+        from vulnscan.web.phase2 import aggregate_usage
+
+        body = aggregate_usage(
+            [
+                {"ai_usage": {"requests": 2, "prompt_tokens": 100, "total_tokens": 150}},
+                {"ai_usage": {"requests": 1, "prompt_tokens": None, "total_tokens": 50}},
+                {},
+            ]
+        )
+        assert body == {
+            "requests": 3,
+            "prompt_tokens": None,
+            "completion_tokens": None,
+            "total_tokens": 200,
+        }
+
+    def test_aggregate_usage_marks_partial_totals_unavailable(self) -> None:
+        from vulnscan.web.phase2 import aggregate_usage
+
+        body = aggregate_usage(
+            [
+                {"ai_usage": {"requests": 1, "total_tokens": 0}},
+                {"ai_usage": {"requests": 1, "total_tokens": None}},
+            ]
+        )
+        assert body["requests"] == 2
+        assert body["total_tokens"] is None
+
+        partial = aggregate_usage(
+            [{"ai_usage": {"requests": 2, "usage_reported_requests": 1, "total_tokens": 0}}]
+        )
+        assert partial["total_tokens"] is None
+        complete = aggregate_usage([{"ai_usage": {"requests": 1, "total_tokens": 0}}])
+        assert complete["total_tokens"] == 0
+
+    def test_aggregate_usage_checks_each_call_for_missing_metrics(self) -> None:
+        from vulnscan.core.scan_service import _model_usage
+        from vulnscan.providers.budget import BudgetManager
+        from vulnscan.web.phase2 import aggregate_usage
+
+        calls = [
+            {"status": "completed", "usage": {"prompt_tokens": 10, "completion_tokens": 5}},
+            {"status": "completed", "usage": {"total_tokens": 20}},
+        ]
+        body = aggregate_usage(
+            [{"ai_usage": _model_usage(calls, BudgetManager()), "model_calls": calls}]
+        )
+        assert body["requests"] == 2
+        assert body["total_tokens"] == 35
+        assert body["prompt_tokens"] is None
+        assert body["completion_tokens"] is None
 
 
 class TestScans:
@@ -180,6 +283,107 @@ class TestScans:
         assert listed["scans"][0]["status"] == "queued"
         assert client.get("/api/scans", params={"status": "completed"}).json()["total"] == 0
         assert client.get("/api/scans", params={"status": "queued"}).json()["total"] == 1
+
+    def test_create_passes_every_scan_choice(self, tmp_path: Path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        import vulnscan.web.phase2_routes as routes
+
+        seen: list[dict[str, object]] = []
+        monkeypatch.setattr(routes, "_execute_web_scan", lambda *a: seen.append(a[3]))
+        client = _client(tmp_path, monkeypatch)
+        body = {
+            "repository_url": "https://example.test/shop",
+            "commit_sha": "a" * 40,
+            "mode": "hunt",
+            "ai_review": False,
+            "ai_report": False,
+            "laya": False,
+            "fail_on": "critical",
+            "allow_cloud_model": True,
+        }
+        response = client.post("/api/scans", json=body, headers=_csrf(client))
+        assert response.status_code == 200
+        scenario = client.get(f"/api/scans/{response.json()['run_id']}").json()["scenario"]
+        assert scenario["mode"] == "hunt" and scenario["laya"] is False
+        assert scenario["profile"] == "fast" and scenario["ai_report"] is False
+        params = seen[0]
+        assert params["allow_cloud_model"] is True
+        assert params["commit"] == "a" * 40
+        assert (params["ai_review"], params["ai_report"], params["laya"]) == (False, False, False)
+        assert params["fail_on"] == "critical"
+
+    def test_execute_keeps_explicit_choices_and_legacy_hunt_default(
+        self,
+        tmp_path: Path,
+        monkeypatch,  # type: ignore[no-untyped-def]
+    ) -> None:
+        import vulnscan.core.config as config_module
+        from vulnscan.web.phase2_routes import _execute_web_scan
+
+        captured: list[dict[str, object]] = []
+
+        def fake_resolve(profile, config, **flags):  # type: ignore[no-untyped-def]
+            captured.append(flags)
+            raise ValueError("stop after config")
+
+        monkeypatch.setattr(config_module, "resolve_config", fake_resolve)
+        base = {"checkout": "x", "repo": "x", "profile": "fast", "mode": "hunt"}
+        explicit = {"ai_review": False, "ai_report": False, "laya": False, "fail_on": "none"}
+        _execute_web_scan(str(tmp_path / "x.db"), str(tmp_path), "web-1", {**base, **explicit})
+        _execute_web_scan(str(tmp_path / "x.db"), str(tmp_path), "web-2", dict(base))
+        assert captured[0]["ai_review"] is False and captured[0]["ai_report"] is False
+        assert captured[0]["laya"] is False and captured[0]["fail_on"] == "none"
+        # Older clients that send only mode=hunt keep review and report on.
+        assert captured[1]["ai_review"] is True and captured[1]["ai_report"] is True
+        assert captured[1]["laya"] is None and captured[1]["fail_on"] == "high"
+        # allow_cloud_model=False turns every model stage off, whatever else was asked.
+        denied = {**base, "allow_cloud_model": False, "ai_review": True, "ai_report": True}
+        _execute_web_scan(str(tmp_path / "x.db"), str(tmp_path), "web-3", denied)
+        assert captured[2]["mode"] == "deterministic"
+        assert captured[2]["ai_review"] is False and captured[2]["ai_report"] is False
+        allowed = {**base, "allow_cloud_model": True}
+        _execute_web_scan(str(tmp_path / "x.db"), str(tmp_path), "web-4", allowed)
+        assert captured[3]["mode"] == "hunt"
+
+    def test_ir11_worker_loads_saved_provider_before_scan(self, tmp_path, monkeypatch):
+        from types import SimpleNamespace
+
+        from vulnscan.core.scan_service import ScanService
+        from vulnscan.infra.envfile import EnvFile
+        from vulnscan.providers.credentials import load_api_key
+        from vulnscan.web.phase2_routes import _execute_web_scan
+
+        key_env = "WEB_WORKER_TEST_API_KEY"
+        monkeypatch.delenv(key_env, raising=False)
+
+        def load_saved_key(_store):
+            monkeypatch.setenv(key_env, "fixture-key")
+
+        observed = []
+
+        def run(_service, _checkout, config, **_kwargs):
+            observed.append((config.provider_model, load_api_key(key_env)))
+
+        monkeypatch.setattr(EnvFile, "load_into_environ", load_saved_key)
+        monkeypatch.setattr(ScanService, "run", run)
+        monkeypatch.setattr(
+            "vulnscan.core.source.resolve_source",
+            lambda *_args, **_kwargs: SimpleNamespace(checkout=str(tmp_path), commit="abc"),
+        )
+        _execute_web_scan(
+            str(tmp_path / "scan.db"),
+            str(tmp_path),
+            "web-key",
+            {
+                "checkout": str(tmp_path),
+                "repo": str(tmp_path),
+                "profile": "full",
+                "mode": "deterministic",
+                "ai_report": True,
+                "provider_profile": "offline-fixture",
+                "provider_model": "requested-model",
+            },
+        )
+        assert observed == [("requested-model", "fixture-key")]
 
     def test_create_hunt_requires_provider(
         self,
@@ -340,6 +544,9 @@ class TestScans:
         leaks = _FakeAdapter()
         leaks.tool = ToolName.GITLEAKS
         registry.register(leaks)
+        native = _FakeAdapter()
+        native.tool = ToolName.NATIVE_HUNT
+        registry.register(native)
         db = str(tmp_path / "adopt.db")
         migrate(create_engine(f"sqlite:///{db}"))
         with get_session(db) as session:

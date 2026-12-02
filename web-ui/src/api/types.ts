@@ -1,4 +1,4 @@
-/** Shared API shapes (Phase 1 skeleton — mirrors WEBUI-NOTES endpoint contract). */
+/** Các định dạng API dùng chung (khung Phase 1 — phản chiếu giao ước endpoint WEBUI-NOTES). */
 export type Severity = "critical" | "high" | "medium" | "low" | "info";
 export type VerificationState = "confirmed" | "unresolved" | "rejected" | "unprocessed";
 export type RunStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
@@ -28,9 +28,9 @@ export interface ScanSummary {
   status: RunStatus;
   gate: "pass" | "fail" | "unknown";
   counts: Counts;
-  /** Findings per severity (lower-cased), e.g. {critical: 4}. Phase 2+. */
+  /** Findings theo mức độ nghiêm trọng (viết thường), ví dụ: {critical: 4}. Phase 2+. */
   severity?: Record<string, number>;
-  /** Top CWE tallies, most frequent first. Phase 2+. */
+  /** Thống kê các CWE hàng đầu, tần suất cao nhất đứng trước. Phase 2+. */
   top_cwe?: { cwe: string; count: number }[];
   stages: StageSummary[];
   created_at: string;
@@ -48,14 +48,14 @@ export interface FindingSummary {
 }
 
 export interface ScanEvent {
-  /** Row id when the backend supplies it (history/SSE payloads do). */
+  /** Id của dòng khi backend cung cấp (các payload history/SSE có chứa). */
   id?: number;
   seq: number;
   kind: EventKind;
   stage: string | null;
   message: string;
   created_at: string;
-  /** Structured payload (status/stage/proposals) when the backend supplies it. */
+  /** Payload có cấu trúc (status/stage/proposals) khi backend cung cấp. */
   payload?: unknown;
 }
 
@@ -65,7 +65,7 @@ export interface EventsHistory {
   next_cursor: number;
 }
 
-/** Phase 3 — live scan snapshot served by GET /api/scans/{id}. */
+/** Phase 3 — snapshot lượt quét trực tiếp do GET /api/scans/{id} phục vụ. */
 export interface LiveAssessment {
   finding_id?: string;
   proposed_severity?: string | null;
@@ -78,6 +78,12 @@ export interface LiveAssessment {
     base_score?: number | null;
     qualitative?: string | null;
     notes?: string;
+    overall_score?: number | null;
+    base_rating?: string | null;
+    overall_rating?: string | null;
+    nomenclature?: string | null;
+    calculation_source?: string | null;
+    metric_assumptions_verified?: boolean;
   } | null;
 }
 
@@ -94,6 +100,14 @@ export interface LiveScanDetail {
   commit: string;
   status: RunStatus | string;
   gate: string;
+  scenario?: {
+    profile: string | null;
+    mode: string | null;
+    laya: boolean | null;
+    ai_review: boolean | null;
+    ai_report: boolean | null;
+    max_ai_findings: number | null;
+  } | null;
   counts: Counts;
   severity: Record<string, number>;
   stages: StageSummary[];
@@ -117,7 +131,12 @@ export type LiveConnection =
   | "polling"
   | "closed";
 
-/** Phase 2 shared shapes (Home / New Scan / Keys). */
+/** Các định dạng dùng chung Phase 2 (Home / New Scan / Keys). */
+
+export interface ScannerOptions {
+  tools: ToolHealth[];
+  profiles: Record<"fast" | "full", string[]>;
+}
 
 export interface ToolHealth {
   tool: string;
@@ -149,10 +168,10 @@ export interface KeyEntry {
 }
 
 export interface UsageSummary {
-  total_budget: number;
-  total_spent: number;
-  available: number;
-  by_provider: Record<string, number>;
+  requests: number;
+  prompt_tokens: number | null;
+  completion_tokens: number | null;
+  total_tokens: number | null;
   run_count: number;
 }
 
@@ -161,7 +180,7 @@ export interface TopCwe {
   count: number;
 }
 
-/** Phase 5 — Reports + Logs shapes (mirror the /api contract). */
+/** Phase 5 — các định dạng Reports + Logs (phản chiếu giao ước /api). */
 export type ReportFormat = "json" | "sarif" | "html" | "markdown" | "txt" | "docx" | "csv";
 
 export interface ReportDescriptor {
@@ -204,11 +223,52 @@ export interface CompareResult {
   baseline: number;
   scans: CompareScanRow[];
   ai?: CompareAiRow[];
+  benchmark?: { reference_run_id: number | null; rows: BenchmarkRow[] };
   by_scanner: { tool: string; counts: Record<string, number> }[];
   by_cwe: { cwe: string; counts: Record<string, number> }[];
   new: CompareEntry[];
   fixed: CompareEntry[];
   changed: CompareEntry[];
+}
+
+export interface BenchmarkRow {
+  run_id: number;
+  scenario: "A0" | "A1" | "A2" | "A3" | "A4" | "custom";
+  profile: string | null;
+  commit: string | null;
+  model: string | null;
+  review_limit: number | null;
+  status: string;
+  gate: string | null;
+  duration_seconds: number | null;
+  stage_durations?: { name: string; status: string; duration_seconds: number | null }[];
+  scanners: {
+    tool: string;
+    status: string;
+    eligible_units: number | null;
+    analyzed_units: number | null;
+    skipped_units: number | null;
+  }[];
+  requests: number | null;
+  completed_requests: number | null;
+  failed_requests: number | null;
+  http_attempts?: number | null;
+  max_model_requests?: number | null;
+  prompt_tokens: number | null;
+  completion_tokens: number | null;
+  total_tokens: number | null;
+  reviewed: number | null;
+  validated: number | null;
+  laya_devices: string[];
+  laya_timeouts: number | null;
+  comparable: boolean;
+  comparison_reason: string | null;
+  limitations?: string[];
+  savings: {
+    duration_percent: number | null;
+    requests_percent: number | null;
+    tokens_percent: number | null;
+  } | null;
 }
 
 export interface CompareAiRow {
@@ -252,7 +312,7 @@ export interface LogsResponse {
   granularity: string;
 }
 
-/** Phase 6: AI-fix proposal for one finding. */
+/** Phase 6: đề xuất AI-fix cho một finding. */
 export type FixProposalStatus = "proposed" | "applied" | "verified" | "failed";
 
 export interface FixVerification {
@@ -282,10 +342,10 @@ export interface FixRequestBody {
   provider_model?: string | null;
 }
 
-/** Model-first hunt provenance (finding metadata.origin). Missing means scanner. */
+/** Nguồn gốc hunt ưu tiên model (metadata.origin của finding). Thiếu nghĩa là từ scanner. */
 export type FindingProvenance = "model" | "scanner" | "both";
 
-/** Phase 4: one row of the findings table (scanner vs AI severities). */
+/** Phase 4: một dòng của bảng findings (mức độ nghiêm trọng từ scanner so với AI). */
 
 export interface FindingListItem {
   id: string;
@@ -301,7 +361,7 @@ export interface FindingListItem {
   file: string;
   line: number;
   origin: "source" | "dependency";
-  /** Hunt provenance (metadata.origin). Optional: absent means scanner. */
+  /** Nguồn gốc hunt (metadata.origin). Tùy chọn: vắng mặt nghĩa là từ scanner. */
   provenance?: FindingProvenance;
 }
 
@@ -312,7 +372,7 @@ export interface FindingsQuery {
   verifications?: string[];
   aiChanged?: boolean | null;
   origin?: "source" | "dependency" | null;
-  /** Client-side hunt-provenance filter (all when null). Never sent to the API. */
+  /** Bộ lọc nguồn gốc hunt phía client (tất cả khi null). Không bao giờ gửi tới API. */
   provenance?: FindingProvenance | null;
   q?: string;
   sort?: "severity" | "title" | "file" | "status";
@@ -368,7 +428,15 @@ export interface AiAssessment {
     base_score: number | null;
     qualitative: string | null;
     notes: string;
+    overall_score?: number | null;
+    base_rating?: string | null;
+    overall_rating?: string | null;
+    nomenclature?: string | null;
+    calculation_source?: string | null;
+    metric_assumptions_verified?: boolean;
   } | null;
+  cvss_score_status?: string;
+  cvss_validation_errors?: string[];
   confidence: number | null;
   assumptions: string[];
   rationale: string;
@@ -380,7 +448,7 @@ export interface VerificationCheck {
   outcome: string;
 }
 
-/** Phase 4: full drawer/page payload for one finding. */
+/** Phase 4: payload đầy đủ dạng drawer/page cho một finding. */
 export interface FindingDetail extends FindingListItem {
   run_id: number;
   description: string;
@@ -395,7 +463,7 @@ export interface FindingDetail extends FindingListItem {
   raw: unknown;
 }
 
-/** Task 4: scan-completion notification. */
+/** Task 4: thông báo hoàn tất lượt quét. */
 export type NotificationKind = "scan_completed" | "gate_failed";
 
 export interface ScanNotification {
@@ -410,4 +478,31 @@ export interface ScanNotification {
 export interface NotificationsResponse {
   notifications: ScanNotification[];
   unread: number;
+}
+// FR-75: environment references only; destination credentials never cross this API.
+export interface OutboundChannel {
+  enabled: boolean;
+  events: string[];
+  token_env?: string;
+  chat_env?: string;
+  webhook_env?: string;
+}
+export interface OutboundSettings {
+  schema_version: 2;
+  mode: "manual" | "automatic";
+  telegram: OutboundChannel;
+  discord: OutboundChannel;
+  webhook: OutboundChannel & { url_env: string; signing_key_env: string; allowed_hosts: string[] };
+}
+export interface OutboundConfig { settings: OutboundSettings; events: Record<string, string> }
+export interface OutboundReceipt {
+  run_id: string;
+  deliveries: Array<{
+    channel: string;
+    status: string;
+    detail: string;
+    events: Array<{ kind: string; label: string; message: string }>;
+    selected_events: string[];
+    delivery_id?: string;
+  }>;
 }

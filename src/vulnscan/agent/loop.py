@@ -1,11 +1,11 @@
-"""Bounded investigation loop — the agentic analysis core.
+"""Vòng lặp điều tra có giới hạn — cốt lõi phân tích theo cơ chế agentic.
 
-Limits:
-- Maximum 5 follow-up tool calls per finding (default, configurable).
-- Only registered tools from ``tools.TOOL_SCHEMAS`` may be invoked.
-- No provider credentials or evaluation labels in context.
-- Provider failure or budget exhaustion preserves baseline scanner findings.
-- Proposals are emitted for T05 validation; never final decisions.
+Giới hạn:
+- Tối đa 5 lượt gọi công cụ follow-up cho mỗi finding (mặc định, có thể cấu hình).
+- Chỉ các công cụ đã đăng ký từ ``tools.TOOL_SCHEMAS`` mới được phép gọi.
+- Không có thông tin xác thực provider hoặc nhãn đánh giá trong context.
+- Lỗi provider hoặc cạn kiệt ngân sách sẽ giữ nguyên các finding từ scanner cơ sở.
+- Các đề xuất được phát ra cho khâu xác thực T05; không bao giờ là quyết định cuối cùng.
 """
 
 from __future__ import annotations
@@ -15,12 +15,14 @@ import logging
 import re
 from collections.abc import Callable
 from datetime import UTC, datetime
+from itertools import islice
 from typing import Any
 
 from vulnscan.contracts.assessment import Assessment, CVSSAssessment
 from vulnscan.contracts.finding import Finding
 from vulnscan.providers.budget import BudgetExhausted
 from vulnscan.providers.client import ChatMessage, ChatResponse, ProviderClient, ProviderError
+from vulnscan.providers.events import emit_model_event
 
 from .tools import TOOL_NAME_SET, TOOL_SCHEMAS
 
@@ -29,22 +31,34 @@ logger = logging.getLogger(__name__)
 ToolHandler = Callable[[dict[str, Any]], dict[str, Any]]
 
 
-def parse_verdict_text(text: str) -> tuple[str, float, str, bool]:
-    """Extract (status, confidence, rationale, explicit) from free text.
+def _json_assessment(text: str) -> dict[str, Any] | None:
+    decoder = json.JSONDecoder()
+    # ponytail: inspect at most 64 JSON starts to bound malformed model-output parsing.
+    for start in islice(re.finditer(r"\{", text), 64):
+        try:
+            payload, _ = decoder.raw_decode(text, start.start())
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(payload, dict) and "proposed_status" in payload:
+            return payload
+    return None
 
-    ``explicit`` is True only when the text carries an unambiguous verdict
-    (JSON block or decisive keywords); otherwise the caller should treat
-    the assessment as hollow and escalate (single-shot fallback / human).
+
+def parse_verdict_text(text: str) -> tuple[str, float, str, bool]:
+    """Trích xuất (status, confidence, rationale, explicit) từ văn bản tự do.
+
+    ``explicit`` là True chỉ khi văn bản chứa kết luận rõ ràng, không nhập nhằng
+    (khối JSON hoặc các từ khóa mang tính quyết định); nếu không, bên gọi nên coi
+    đánh giá này là rỗng và chuyển cấp xử lý (fallback sang single-shot / con người).
     """
     status = "unresolved"
     confidence = 0.5
     rationale = text
     explicit = False
 
-    json_match = re.search(r"\{[^{}]*\"proposed_status\"[^{}]*\}", text, re.DOTALL)
-    if json_match:
+    parsed = _json_assessment(text)
+    if parsed is not None:
         try:
-            parsed = json.loads(json_match.group())
             status = str(parsed.get("proposed_status", "unresolved")).lower()
             confidence = float(parsed.get("confidence", 0.5))
             rationale = str(parsed.get("rationale", text))
@@ -82,17 +96,41 @@ def parse_verdict_text(text: str) -> tuple[str, float, str, bool]:
     return status, confidence, (rationale or text)[:2000], explicit
 
 
+def parse_cvss_and_assumptions(text: str) -> tuple[CVSSAssessment | None, list[str], list[str]]:
+    """Compute a supplied vector; retain assumptions as unverified model data."""
+    payload = _json_assessment(text)
+    if payload is None:
+        return None, [], []
+    raw_assumptions = payload.get("assumptions", [])
+    assumptions = (
+        [value for value in raw_assumptions if isinstance(value, str)]
+        if isinstance(raw_assumptions, list)
+        else []
+    )
+    vector = payload.get("cvss_vector")
+    if vector is None or vector == "":
+        return None, assumptions, []
+    if not isinstance(vector, str):
+        return None, assumptions, ["CVSS proposal must be a complete v4.0 vector string"]
+    from vulnscan.assessment.cvss import validate
+
+    errors = validate(vector)
+    if errors:
+        return None, assumptions, errors
+    return CVSSAssessment(vector=vector, source="ai-proposal"), assumptions, []
+
+
 class AgentLoop:
-    """Run the bounded investigation for a single finding.
+    """Chạy điều tra có giới hạn cho một finding đơn lẻ.
 
     Parameters
     ----------
     client:
-        Configured :class:`ProviderClient` with budget enforcement.
+        :class:`ProviderClient` đã được cấu hình với cơ chế thực thi ngân sách.
     tool_handlers:
-        Map of tool name → callable that executes it locally.
+        Bản đồ ánh xạ tên công cụ → callable thực thi công cụ đó cục bộ.
     max_followups:
-        Maximum tool-call rounds before the loop yields (default 5).
+        Số vòng gọi công cụ tối đa trước khi vòng lặp dừng (mặc định 5).
     """
 
     def __init__(
@@ -113,10 +151,10 @@ class AgentLoop:
         self.model_version = model_version
 
     def investigate(self, finding: Finding, context: dict[str, Any]) -> Assessment:
-        """Run the bounded loop for *finding* and return an Assessment proposal.
+        """Chạy vòng lặp có giới hạn cho *finding* và trả về đề xuất Assessment.
 
-        On provider failure or budget exhaustion the baseline scanner findings
-        are preserved and an ``unresolved`` assessment is returned.
+        Khi provider gặp sự cố hoặc cạn kiệt ngân sách, các finding từ scanner cơ sở
+        được bảo toàn và đánh giá ``unresolved`` sẽ được trả về.
         """
         try:
             return self._run_loop(finding, context)
@@ -155,6 +193,7 @@ class AgentLoop:
         for step in range(self.max_followups + 1):
             resp: ChatResponse = self.client.chat(
                 messages,
+                model=self.model_id if self.model_id != "unknown" else None,
                 tools=TOOL_SCHEMAS if step < self.max_followups else None,
                 tool_choice="auto" if step < self.max_followups else "none",
             )
@@ -172,22 +211,34 @@ class AgentLoop:
                 )
             )
 
-            for tc in resp.tool_calls:
+            def _exec_tc(tc: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
                 tool_name = tc["function"]["name"]
                 if tool_name not in TOOL_NAME_SET:
-                    tool_result = {"error": f"Tool '{tool_name}' is not registered."}
-                else:
-                    try:
-                        args = json.loads(tc["function"]["arguments"])
-                        handler = self.tool_handlers.get(tool_name)
-                        if handler:
-                            tool_result = handler(args)
-                        else:
-                            tool_result = {"error": f"No handler for tool '{tool_name}'."}
-                    except Exception as exc:  # noqa: BLE001 - arbitrary tool handler boundary
-                        logger.warning("Tool %s failed: %s", tool_name, exc)
-                        tool_result = {"error": str(exc)}
+                    return tc, {"error": f"Tool '{tool_name}' is not registered."}
+                try:
+                    args = json.loads(tc["function"]["arguments"])
+                    handler = self.tool_handlers.get(tool_name)
+                    if handler:
+                        return tc, handler(args)
+                    return tc, {"error": f"No handler for tool '{tool_name}'."}
+                except Exception as exc:  # noqa: BLE001 - arbitrary tool handler boundary
+                    logger.warning("Tool %s failed: %s", tool_name, exc)
+                    return tc, {"error": str(exc)}
 
+            if len(resp.tool_calls) > 1:
+                from concurrent.futures import ThreadPoolExecutor
+                from contextvars import copy_context
+
+                with ThreadPoolExecutor(max_workers=min(4, len(resp.tool_calls))) as pool:
+                    pending = [
+                        pool.submit(copy_context().run, _exec_tc, tc) for tc in resp.tool_calls
+                    ]
+                    executed = [task.result() for task in pending]
+            else:
+                executed = [_exec_tc(tc) for tc in resp.tool_calls]
+
+            for tc, tool_result in executed:
+                tool_name = tc["function"]["name"]
                 messages.append(
                     ChatMessage(
                         role="tool",
@@ -195,9 +246,17 @@ class AgentLoop:
                         tool_call_id=tc["id"],
                     )
                 )
+                emit_model_event(
+                    "tool",
+                    "failed" if "error" in tool_result else "completed",
+                    f"Investigation tool {tool_name}: "
+                    + ("failed or rejected" if "error" in tool_result else "completed"),
+                    provider=self.provider_id,
+                    model=self.model_id,
+                )
                 tool_calls_made += 1
 
-        # Exhausted follow-ups
+        # Đã dùng hết số lần follow-up
         now = datetime.now(UTC)
         return Assessment(
             assessment_id=f"assess-{finding.finding_id}-partial",
@@ -217,9 +276,13 @@ class AgentLoop:
     def _build_system_prompt(self, finding: Finding, context: dict[str, Any]) -> str:
         return (
             "You are a security analyst assistant helping triage and assess "
-            "vulnerability findings in Java Servlet/JSP source code.\n\n"
+            "vulnerability findings across Java/JVM, JavaScript/TypeScript, Python, "
+            "PHP, Go, C/C++, and C#/.NET source code.\n\n"
             "RULES:\n"
             "- You may ONLY use the registered tools provided.\n"
+            "- You may invoke scanner tools (run_semgrep_scan, run_codeql_scan, "
+            "run_owasp_scan, run_secret_scan, run_config_audit, query_scanner_findings, "
+            "explain_scanner_rule) in addition to code reading tools to verify flows.\n"
             "- Do not fabricate source code, file contents, or evidence.\n"
             "- If information is missing, say so explicitly.\n"
             "- Propose CVSS v4.0 vectors only when evidence supports the metrics.\n"
@@ -245,10 +308,14 @@ class AgentLoop:
             f"  Severity: {finding.severity.value}\n"
             f"  Fingerprint: {finding.fingerprint}\n\n"
             f"Scanner observations:\n{obs_summary}\n\n"
-            "Use the available tools to inspect source code, look up routes, "
-            "retrieve evidence, and check coverage before making your assessment. "
+            "Use the available tools to inspect source code, run targeted scanner checks "
+            "(Semgrep/CodeQL/OWASP/Gitleaks/Config Audit) or query existing scanner findings, "
+            "look up routes, retrieve evidence, and check coverage before making your assessment. "
             "End with a JSON assessment block containing: proposed_status, "
-            "confidence, rationale, cvss_vector (if evidence supports it)."
+            "confidence, rationale, assumptions, cvss_vector (if evidence supports it). "
+            "A CVSS v4.0 vector requires AV, AC, AT, PR, UI, VC, VI, VA, SC, SI, SA in that order; "
+            "use UI:N/P/A and AT:N/P. Do not invent unknown metric values or numeric scores; "
+            "omit the vector when the evidence does not support a complete assessment."
         )
 
     def _parse_assessment(
@@ -258,24 +325,9 @@ class AgentLoop:
         tool_calls: int,
         total_tokens: int,
     ) -> Assessment:
-        """Parse the final LLM response into an Assessment proposal."""
+        """Phân tích phản hồi cuối cùng của LLM thành một đề xuất Assessment."""
         proposed_status, confidence, rationale, explicit = parse_verdict_text(resp.content)
-        _ = explicit
-
-        cvss_vector = None
-        json_match = re.search(r"\{[^{}]*\"proposed_status\"[^{}]*\}", resp.content, re.DOTALL)
-        if json_match:
-            try:
-                cvss_vector = json.loads(json_match.group()).get("cvss_vector")
-            except (json.JSONDecodeError, ValueError, TypeError, AttributeError):
-                cvss_vector = None
-
-        cvss = None
-        if cvss_vector:
-            try:
-                cvss = CVSSAssessment(vector=str(cvss_vector), source="ai-proposal")
-            except (TypeError, ValueError) as exc:
-                logger.debug("Ignoring invalid AI CVSS proposal %r: %s", cvss_vector, exc)
+        cvss, assumptions, cvss_errors = parse_cvss_and_assumptions(resp.content)
 
         now = datetime.now(UTC)
         return Assessment(
@@ -285,11 +337,22 @@ class AgentLoop:
             proposed_status=proposed_status,
             rationale=rationale[:2000],
             cvss=cvss,
+            assumptions=assumptions,
             evidence_refs=[o.observation_id for o in finding.observations],
             confidence=confidence,
             provider_id=self.provider_id,
             model_id=self.model_id,
             model_version=self.model_version,
             created_at=now,
-            metadata={"tool_calls_made": tool_calls, "total_tokens": total_tokens},
+            metadata={
+                "tool_calls_made": tool_calls,
+                "total_tokens": total_tokens,
+                "verdict_explicit": explicit,
+                "cvss_validation_errors": cvss_errors,
+                "cvss_score_status": "computed"
+                if cvss is not None
+                else "invalid"
+                if cvss_errors
+                else "not_provided",
+            },
         )

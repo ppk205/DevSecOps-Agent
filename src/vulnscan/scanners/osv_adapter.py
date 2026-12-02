@@ -1,16 +1,16 @@
-"""OSV.dev adapter — dependency CVE lookup replacing flaky NVD downloads.
+"""Adapter OSV.dev — tra cứu CVE của dependency thay thế việc tải NVD thiếu ổn định.
 
-Parses dependency manifests from the checkout (``pom.xml``, ``package-lock.json``,
-``requirements.txt``), batches them into ``POST https://api.osv.dev/v1/querybatch``
-(timeout 30s), and maps CVEs to observations (``rule_id`` ``osv-<id>``).
+Phân tích các manifest của dependency từ mã nguồn (``pom.xml``, ``package-lock.json``,
+``requirements.txt``), gom nhóm chúng gửi tới ``POST https://api.osv.dev/v1/querybatch``
+(thời gian chờ 30 giây), và ánh xạ các CVE thành observation (``rule_id`` ``osv-<id>``).
 
-Network failure is an *offline-degraded* condition, never an exception: the
-adapter returns a ``skipped`` :class:`ScannerResult` with the reason recorded.
-No local binary is required, so :meth:`capabilities` always reports available
-(the scan spec can still disable the tool).
+Lỗi mạng là điều kiện *giảm cấp khi offline*, không bao giờ là một ngoại lệ:
+adapter trả về một :class:`ScannerResult` với trạng thái ``skipped`` cùng lý do được ghi nhận.
+Không yêu cầu binary cục bộ, do đó :meth:`capabilities` luôn báo cáo khả dụng
+(scan spec vẫn có thể vô hiệu hóa công cụ này).
 
-The adapter reuses the :attr:`ToolName.OWASP_DEPENDENCY_CHECK` tool slot (there
-is no OSV member in the contract enum) and sets ``tool_version='osv.dev'``.
+Adapter tái sử dụng vị trí công cụ :attr:`ToolName.OWASP_DEPENDENCY_CHECK` (không
+có thành viên OSV trong enum của contract) và đặt ``tool_version='osv.dev'``.
 """
 
 from __future__ import annotations
@@ -52,12 +52,12 @@ _REQUIREMENT_PIN = re.compile(r"^\s*([A-Za-z0-9_.\-]+(?:\[[^\]]+\])?)\s*==\s*([^
 
 @dataclass(frozen=True)
 class OsvPackage:
-    """One pinned dependency resolved from a manifest file."""
+    """Một dependency đã ghim được resolve từ file manifest."""
 
     ecosystem: str
     name: str
     version: str
-    manifest: str  # checkout-relative POSIX path of the manifest file
+    manifest: str  # đường dẫn POSIX tương đối so với thư mục checkout của file manifest
 
 
 def _local(tag: str) -> str:
@@ -65,7 +65,13 @@ def _local(tag: str) -> str:
 
 
 def parse_pom_xml(text: str, *, manifest: str) -> list[OsvPackage]:
-    """Parse Maven ``pom.xml`` dependencies into OSV packages (ecosystem Maven)."""
+    """Parse Maven ``pom.xml`` dependencies into OSV packages (ecosystem Maven).
+
+    Resolves ``${property}`` placeholders from ``<properties>`` (plus
+    ``project.version`` / ``project.parent.version``) and includes the
+    ``<parent>`` BOM coordinate when pinned so pre-build SCA works without
+    running Maven.
+    """
     # stdlib ElementTree does not fetch external entities, but internal
     # ``<!ENTITY`` expansions (billion laughs) come from the scanned repo
     # itself, so refuse entity declarations outright before parsing.
@@ -75,7 +81,57 @@ def parse_pom_xml(text: str, *, manifest: str) -> list[OsvPackage]:
         root = ET.fromstring(text)
     except ET.ParseError:
         return []
+
+    props: dict[str, str] = {}
+    parent_fields: dict[str, str] = {}
+    for child in root:
+        tag = _local(child.tag)
+        if tag == "version" and (child.text or "").strip():
+            props["project.version"] = (child.text or "").strip()
+        elif tag == "parent":
+            for pchild in child:
+                parent_fields[_local(pchild.tag)] = (pchild.text or "").strip()
+            if parent_fields.get("version"):
+                props["project.parent.version"] = parent_fields["version"]
+                props.setdefault("project.version", parent_fields["version"])
+        elif tag == "properties":
+            for prop in child:
+                val = (prop.text or "").strip()
+                if val:
+                    props[_local(prop.tag)] = val
+
+    def _resolve_props(raw: str) -> str:
+        val = raw.strip()
+        for _ in range(3):
+            if "${" not in val:
+                break
+            updated = re.sub(
+                r"\$\{([^}]+)\}",
+                lambda m: props.get(m.group(1).strip(), m.group(0)),
+                val,
+            )
+            if updated == val:
+                break
+            val = updated
+        return val
+
     packages: list[OsvPackage] = []
+    seen: set[tuple[str, str]] = set()
+
+    if parent_fields.get("artifactId") and parent_fields.get("version"):
+        p_ver = _resolve_props(parent_fields["version"])
+        if p_ver and "$" not in p_ver:
+            p_group = parent_fields.get("groupId", "")
+            p_name = (
+                f"{p_group}:{parent_fields['artifactId']}"
+                if p_group
+                else parent_fields["artifactId"]
+            )
+            seen.add((p_name, p_ver))
+            packages.append(
+                OsvPackage(ecosystem="Maven", name=p_name, version=p_ver, manifest=manifest)
+            )
+
     for node in root.iter():
         if _local(node.tag) != "dependency":
             continue
@@ -83,11 +139,15 @@ def parse_pom_xml(text: str, *, manifest: str) -> list[OsvPackage]:
         for child in node:
             fields[_local(child.tag)] = (child.text or "").strip()
         artifact = fields.get("artifactId", "")
-        version = fields.get("version", "")
+        version = _resolve_props(fields.get("version", ""))
         if not artifact or not version or "$" in version:
             continue
         group = fields.get("groupId", "")
         name = f"{group}:{artifact}" if group else artifact
+        key = (name, version)
+        if key in seen:
+            continue
+        seen.add(key)
         packages.append(
             OsvPackage(ecosystem="Maven", name=name, version=version, manifest=manifest)
         )
@@ -95,12 +155,12 @@ def parse_pom_xml(text: str, *, manifest: str) -> list[OsvPackage]:
 
 
 def _package_lock_name(key: str) -> str:
-    # npm v7+ keys look like "node_modules/a" (nested: "node_modules/a/node_modules/b").
+    # các khóa npm v7+ có dạng "node_modules/a" (lồng nhau: "node_modules/a/node_modules/b").
     return key.split("node_modules/")[-1] if "node_modules/" in key else key
 
 
 def parse_package_lock(data: dict[str, Any], *, manifest: str) -> list[OsvPackage]:
-    """Parse ``package-lock.json`` (v7+ ``packages`` or legacy ``dependencies``)."""
+    """Phân tích ``package-lock.json`` (``packages`` từ v7+ hoặc ``dependencies`` cũ)."""
     packages: list[OsvPackage] = []
     nested = data.get("packages")
     if isinstance(nested, dict):
@@ -134,7 +194,7 @@ def parse_package_lock(data: dict[str, Any], *, manifest: str) -> list[OsvPackag
 
 
 def parse_requirements_txt(text: str, *, manifest: str) -> list[OsvPackage]:
-    """Parse ``requirements.txt`` ``name==version`` pins (ecosystem PyPI)."""
+    """Phân tích các ghim ``name==version`` trong ``requirements.txt`` (ecosystem PyPI)."""
     packages: list[OsvPackage] = []
     for raw_line in text.splitlines():
         line = raw_line.split("#", 1)[0].split(";", 1)[0].strip().strip("\"'")
@@ -153,8 +213,203 @@ def parse_requirements_txt(text: str, *, manifest: str) -> list[OsvPackage]:
     return packages
 
 
-def collect_packages(workdir: str | Path) -> tuple[list[OsvPackage], list[str]]:
+def parse_go_mod(text: str, *, manifest: str) -> list[OsvPackage]:
+    """Parse ``go.mod`` require directives (ecosystem Go)."""
+    packages: list[OsvPackage] = []
+    in_block = False
+    for raw_line in text.splitlines():
+        line = raw_line.split("//", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("require (") or line == "require(":
+            in_block = True
+            continue
+        if in_block and line == ")":
+            in_block = False
+            continue
+        entry = (
+            line[len("require ") :].strip()
+            if line.startswith("require ")
+            else (line if in_block else "")
+        )
+        if not entry:
+            continue
+        parts = entry.split()
+        if len(parts) >= 2:
+            name, version = parts[0], parts[1].lstrip("v")
+            if name and version and version[0].isdigit():
+                packages.append(
+                    OsvPackage(ecosystem="Go", name=name, version=f"v{version}", manifest=manifest)
+                )
+    return packages
+
+
+def parse_composer_lock(data: dict[str, Any], *, manifest: str) -> list[OsvPackage]:
+    """Parse PHP ``composer.lock`` packages (ecosystem Packagist)."""
+    packages: list[OsvPackage] = []
+    for section in ("packages", "packages-dev"):
+        entries = data.get(section)
+        if not isinstance(entries, list):
+            continue
+        for item in entries:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()
+            version = str(item.get("version") or "").strip().lstrip("v")
+            if name and version:
+                packages.append(
+                    OsvPackage(ecosystem="Packagist", name=name, version=version, manifest=manifest)
+                )
+    return packages
+
+
+def parse_composer_json(data: dict[str, Any], *, manifest: str) -> list[OsvPackage]:
+    """Parse pinned entries from PHP ``composer.json`` (ecosystem Packagist)."""
+    packages: list[OsvPackage] = []
+    for section in ("require", "require-dev"):
+        entries = data.get(section)
+        if not isinstance(entries, dict):
+            continue
+        for name, raw_ver in entries.items():
+            if not isinstance(name, str) or "/" not in name:
+                continue
+            ver = str(raw_ver or "").strip().lstrip("^~>=<v ")
+            if ver and ver[0].isdigit() and "*" not in ver and " " not in ver:
+                packages.append(
+                    OsvPackage(ecosystem="Packagist", name=name, version=ver, manifest=manifest)
+                )
+    return packages
+
+
+def parse_csproj(text: str, *, manifest: str) -> list[OsvPackage]:
+    """Parse .NET ``*.csproj`` PackageReference entries (ecosystem NuGet)."""
+    if "<!ENTITY" in text.upper():
+        return []
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError:
+        return []
+    packages: list[OsvPackage] = []
+    for node in root.iter():
+        if _local(node.tag) != "PackageReference":
+            continue
+        name = (node.attrib.get("Include") or node.attrib.get("Update") or "").strip()
+        version = (node.attrib.get("Version") or "").strip()
+        if not version:
+            for child in node:
+                if _local(child.tag) == "Version" and child.text:
+                    version = child.text.strip()
+                    break
+        if name and version and "$" not in version and "*" not in version:
+            packages.append(
+                OsvPackage(ecosystem="NuGet", name=name, version=version, manifest=manifest)
+            )
+    return packages
+
+
+def parse_conanfile_txt(text: str, *, manifest: str) -> list[OsvPackage]:
+    """Parse C/C++ ``conanfile.txt`` [requires] entries (ecosystem ConanCenter)."""
+    packages: list[OsvPackage] = []
+    in_requires = False
+    for raw_line in text.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_requires = line.lower() == "[requires]"
+            continue
+        if not in_requires or "/" not in line:
+            continue
+        pkg_spec = line.split("@", 1)[0]
+        parts = pkg_spec.split("/", 1)
+        if len(parts) == 2:
+            name, version = parts[0].strip(), parts[1].strip()
+            if name and version and "[" not in version:
+                packages.append(
+                    OsvPackage(
+                        ecosystem="ConanCenter", name=name, version=version, manifest=manifest
+                    )
+                )
+    return packages
+
+
+def parse_vcpkg_json(data: dict[str, Any], *, manifest: str) -> list[OsvPackage]:
+    """Parse C/C++ ``vcpkg.json`` overrides/dependencies with explicit versions."""
+    packages: list[OsvPackage] = []
+    for section in ("overrides", "dependencies"):
+        entries = data.get(section)
+        if not isinstance(entries, list):
+            continue
+        for item in entries:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()
+            version = str(
+                item.get("version") or item.get("version>=") or item.get("version-semver") or ""
+            ).strip()
+            if name and version:
+                packages.append(
+                    OsvPackage(ecosystem="OSS-Fuzz", name=name, version=version, manifest=manifest)
+                )
+    return packages
+
+
+def _parse_manifest_file(path: Path, rel: str) -> list[OsvPackage]:
+    import json as _json
+
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    name = path.name.lower()
+    if name == "pom.xml":
+        return parse_pom_xml(text, manifest=rel)
+    if name == "package-lock.json":
+        try:
+            data = _json.loads(text)
+        except ValueError:
+            return []
+        return parse_package_lock(data, manifest=rel) if isinstance(data, dict) else []
+    if name == "requirements.txt":
+        return parse_requirements_txt(text, manifest=rel)
+    if name == "go.mod":
+        return parse_go_mod(text, manifest=rel)
+    if name == "composer.lock":
+        try:
+            data = _json.loads(text)
+        except ValueError:
+            return []
+        return parse_composer_lock(data, manifest=rel) if isinstance(data, dict) else []
+    if name == "composer.json":
+        try:
+            data = _json.loads(text)
+        except ValueError:
+            return []
+        return parse_composer_json(data, manifest=rel) if isinstance(data, dict) else []
+    if name.endswith(".csproj"):
+        return parse_csproj(text, manifest=rel)
+    if name == "conanfile.txt":
+        return parse_conanfile_txt(text, manifest=rel)
+    if name == "vcpkg.json":
+        try:
+            data = _json.loads(text)
+        except ValueError:
+            return []
+        return parse_vcpkg_json(data, manifest=rel) if isinstance(data, dict) else []
+    return []
+
+
+def collect_packages(
+    workdir: str | Path,
+    *,
+    manifest_path: str | None = None,
+) -> tuple[list[OsvPackage], list[str]]:
     """Collect pinned packages from every manifest under *workdir*.
+
+    Supports all 7 language families: Maven (``pom.xml``), npm
+    (``package-lock.json``), PyPI (``requirements.txt``), Go (``go.mod``),
+    PHP (``composer.lock``/``composer.json``), .NET (``*.csproj``), and
+    C/C++ (``conanfile.txt``/``vcpkg.json``).
 
     Returns ``(packages, manifests)`` where ``manifests`` are the
     checkout-relative POSIX paths of manifest files found (even unparsable
@@ -163,35 +418,45 @@ def collect_packages(workdir: str | Path) -> tuple[list[OsvPackage], list[str]]:
     root = Path(workdir)
     packages: list[OsvPackage] = []
     manifests: list[str] = []
-    try:
-        pom_files = sorted(root.rglob("pom.xml"))
-        lock_files = sorted(root.rglob("package-lock.json"))
-        req_files = sorted(root.rglob("requirements.txt"))
-    except OSError:
-        return [], []
-    for path in pom_files + lock_files + req_files:
-        try:
-            rel = path.relative_to(root).as_posix()
-        except ValueError:
-            continue
-        manifests.append(rel)
-        try:
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        if path.name == "pom.xml":
-            packages.extend(parse_pom_xml(text, manifest=rel))
-        elif path.name == "package-lock.json":
-            import json as _json
 
+    if manifest_path:
+        candidate = (root / manifest_path).resolve()
+        try:
+            rel = candidate.relative_to(root.resolve()).as_posix()
+        except ValueError:
+            return [], []
+        if not candidate.is_file():
+            return [], []
+        manifests.append(rel)
+        packages.extend(_parse_manifest_file(candidate, rel))
+    else:
+        patterns = (
+            "pom.xml",
+            "package-lock.json",
+            "requirements.txt",
+            "go.mod",
+            "composer.lock",
+            "composer.json",
+            "*.csproj",
+            "conanfile.txt",
+            "vcpkg.json",
+        )
+        found_paths: list[Path] = []
+        try:
+            for pattern in patterns:
+                found_paths.extend(sorted(root.rglob(pattern)))
+        except OSError:
+            return [], []
+        for path in found_paths:
+            if not path.is_file():
+                continue
             try:
-                data = _json.loads(text)
+                rel = path.relative_to(root).as_posix()
             except ValueError:
                 continue
-            if isinstance(data, dict):
-                packages.extend(parse_package_lock(data, manifest=rel))
-        else:
-            packages.extend(parse_requirements_txt(text, manifest=rel))
+            manifests.append(rel)
+            packages.extend(_parse_manifest_file(path, rel))
+
     seen: dict[tuple[str, str, str], OsvPackage] = {}
     for pkg in packages:
         seen.setdefault((pkg.ecosystem, pkg.name, pkg.version), pkg)
@@ -225,7 +490,7 @@ def _cvss_to_severity(score: float | None) -> Severity | None:
 
 
 def _severity_from_vuln(vuln: dict[str, Any]) -> tuple[Severity, str | None]:
-    """Map an OSV vuln entry to contract Severity (default HIGH when no CVSS)."""
+    """Ánh xạ một mục vuln OSV sang Severity của contract (mặc định HIGH khi không có CVSS)."""
     best: float | None = None
     named: Severity | None = None
 
@@ -280,8 +545,8 @@ def map_osv_response(
     tool_version: str,
     source_snapshot: str,
 ) -> list[Observation]:
-    """Map an OSV ``querybatch`` response to observations aligned with *queries*."""
-    del source_snapshot  # manifest path is the location; snapshot lives on coverage.
+    """Ánh xạ response ``querybatch`` của OSV thành các observation căn chỉnh theo *queries*."""
+    del source_snapshot  # đường dẫn manifest là vị trí; snapshot nằm trong độ bao phủ.
     now = datetime.now(UTC)
     observations: list[Observation] = []
     results = response.get("results", [])
@@ -332,7 +597,7 @@ def query_osv(
     timeout: float = REQUEST_TIMEOUT,
     batch_size: int = BATCH_SIZE,
 ) -> list[dict[str, Any]]:
-    """POST *packages* to OSV ``querybatch``; returns per-query result entries."""
+    """POST *packages* tới ``querybatch`` của OSV; trả về các mục kết quả theo từng truy vấn."""
     entries: list[dict[str, Any]] = []
     for start in range(0, len(packages), batch_size):
         chunk = packages[start : start + batch_size]
@@ -345,7 +610,13 @@ def query_osv(
                 for pkg in chunk
             ]
         }
-        response = httpx.post(OSV_QUERYBATCH_URL, json=payload, timeout=timeout)
+        try:
+            response = httpx.post(OSV_QUERYBATCH_URL, json=payload, timeout=timeout)
+        except httpx.InvalidURL:
+            from vulnscan.providers.client import _make_http_client
+
+            with _make_http_client(timeout) as client:
+                response = client.post(OSV_QUERYBATCH_URL, json=payload)
         response.raise_for_status()
         data = response.json()
         results = data.get("results", []) if isinstance(data, dict) else []
@@ -385,7 +656,7 @@ def _coverage_for_manifests(
 
 
 class OSVAdapter(ScannerAdapter):
-    """OSV.dev dependency-CVE lookup (dependency track, no local binary)."""
+    """Tra cứu dependency-CVE trên OSV.dev (luồng dependency, không dùng binary cục bộ)."""
 
     tool = ToolName.OWASP_DEPENDENCY_CHECK
     binary_name = "osv.dev"
@@ -399,7 +670,7 @@ class OSVAdapter(ScannerAdapter):
             reason=None,
         )
 
-    def _skipped_offline(self, spec: ScanSpecification, started: Any, reason: str) -> Any:
+    def _skipped_offline(self, spec: ScanSpecification, started: Any, reason: str) -> ScannerResult:
         return ScannerResult(
             run_id=spec.run_id or "unassigned",
             tool=self.tool,
@@ -418,7 +689,13 @@ class OSVAdapter(ScannerAdapter):
         if tool_cfg and not tool_cfg.enabled:
             return self._skipped_result(spec, started, "disabled in scan spec")
 
-        packages, manifests = collect_packages(workdir)
+        manifest_path: str | None = None
+        if tool_cfg and isinstance(tool_cfg.options, dict):
+            raw_mp = tool_cfg.options.get("manifest_path")
+            if isinstance(raw_mp, str) and raw_mp.strip():
+                manifest_path = raw_mp.strip()
+
+        packages, manifests = collect_packages(workdir, manifest_path=manifest_path)
         if not packages:
             finished = datetime.now(UTC)
             return ScannerResult(
@@ -454,7 +731,7 @@ class OSVAdapter(ScannerAdapter):
         try:
             entries = query_osv(packages)
         except (httpx.HTTPError, OSError, TimeoutError, ValueError) as exc:
-            # offline or API failure -> degraded, never raise
+            # lỗi offline hoặc lỗi API -> giảm cấp, không bao giờ ném ngoại lệ
             return self._skipped_offline(spec, started, f"osv.dev unreachable: {exc}")
 
         finished = datetime.now(UTC)

@@ -1,4 +1,4 @@
-// Package dashboard preserves local dashboard routes and escaped templates.
+// Package dashboard duy trì các route dashboard cục bộ và các template đã escape.
 package dashboard
 
 import (
@@ -46,7 +46,7 @@ func (s *Server) Handler() http.Handler {
 		cfg.OutputDir = s.Output
 		checkout := r.FormValue("repository_checkout_path")
 		if checkout == "" {
-			checkout = "."
+			checkout = r.FormValue("target_repository_url")
 		}
 		result, err := s.Backend.Run(r.Context(), map[string]any{"checkout": checkout, "repo": r.FormValue("target_repository_url"), "commit": r.FormValue("target_commit_sha"), "configuration": cfg}, nil)
 		if err != nil {
@@ -182,6 +182,7 @@ func (s *Server) Handler() http.Handler {
 }
 func (s *Server) render(w http.ResponseWriter, r *http.Request, name string, data map[string]any) {
 	data["csrf_token"] = r.Context().Value(csrfKey{})
+	data["page_path"] = r.URL.Path
 	var html string
 	if err := s.Backend.Client.Call(r.Context(), "render_page", map[string]any{"template": name, "context": data}, &html, nil); err != nil {
 		s.failure(w, err)

@@ -18,6 +18,20 @@ Laya disabled. The loader now resolves the requested revision, or hashes a
 local checkpoint, and records the actual device. Inference uses a persistent
 Python child, real batches, bounded inputs and enforceable cancellation.
 
+The default `device="auto"` prefers CUDA, then Vulkan, then CPU. The worker
+probes its own PyTorch runtime. A system Vulkan driver alone cannot run the
+checkpoint. The worker can fall back when a GPU cannot load or run the model.
+An explicit device in the scan configuration takes precedence over
+`LAYA_DEVICE`. With `auto`, `LAYA_DEVICE` can select an explicit device.
+`LAYA_WORKER_PYTHON` can select a separate environment with Laya, PyTorch and
+the application package installed.
+
+On Windows source checkouts, Laya discovers the workspace worker installed
+under `.tools/laya-windows`, preferring its CUDA environment. An explicit
+`LAYA_WORKER_PYTHON` takes precedence. With Laya enabled, a dashboard scan
+starts the worker at the first routing batch and shows processed findings,
+the actual device, and backend errors as batches return.
+
 ## What the existing experiment shows
 
 `evidence/t09/eval_agentlabels.json` contains 29 findings from one project. Its

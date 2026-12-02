@@ -7,8 +7,8 @@ import (
 	"devsecops-agent/internal/bridge"
 )
 
-// RunActivity reads retained diagnostics without fetching evidence-heavy findings.
-// FR-71, DR-09 and IR-16 require history to identify its own run and events.
+// RunActivity đọc các chẩn đoán được giữ lại mà không cần tải các finding nặng về bằng chứng.
+// FR-71, DR-09 và IR-16 yêu cầu lịch sử phải nhận diện lượt chạy và sự kiện của chính nó.
 type RunActivity struct {
 	RunSummary
 	Events []bridge.Event `json:"events"`
@@ -27,6 +27,8 @@ func (s *Store) Activity(ctx context.Context, id string) (RunActivity, error) {
 		'exit_code', json_extract(result_json,'$.exit_code'),
 		'findings', (SELECT count(*) FROM findings WHERE run_id=runs.id),
 		'errors', json_extract(result_json,'$.errors'),
+		'ai_usage', json_extract(result_json,'$.ai_usage'),
+		'ai_assessment_count', json_array_length(result_json,'$.assessments'),
 		'reports', json_extract(result_json,'$.reports'),
 		'summary_path', json_extract(result_json,'$.summary_path'))
 		FROM runs WHERE id=?`, info.ID).Scan(&events, &result)

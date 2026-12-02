@@ -1,9 +1,9 @@
-"""Phase 2 helpers: tools, settings, keys, usage, scans (thin over services).
+"""Các helper Phase 2: tools, settings, keys, usage, scans (lớp mỏng trên services).
 
-Keys are stored ONLY via the project-local ``.env`` mechanism
-(:class:`vulnscan.infra.envfile.EnvFile`) plus ``.providers/*.json`` profiles
-(:mod:`vulnscan.providers.profile_store`). Secrets are never returned —
-only a masked ``••••`` + last-4 display string.
+Khóa CHỈ được lưu qua cơ chế ``.env`` cục bộ của dự án
+(:class:`vulnscan.infra.envfile.EnvFile`) cùng với profile ``.providers/*.json``
+(:mod:`vulnscan.providers.profile_store`). Secret không bao giờ được trả về —
+chỉ trả về chuỗi hiển thị đã che ``••••`` + 4 ký tự cuối.
 """
 
 from __future__ import annotations
@@ -14,8 +14,6 @@ from pathlib import Path
 from typing import Any
 
 from vulnscan.infra.envfile import EnvFile, find_project_root
-
-BUDGET_TOTAL_USD = 50.0
 
 _SETTINGS_FILENAME = ".pitwall-settings.json"
 
@@ -84,7 +82,7 @@ def _validate_general_settings(values: dict[str, Any]) -> None:
 
 
 def mask_key(value: str) -> str:
-    """Masked display: ``••••`` + last-4. Never the secret itself."""
+    """Hiển thị dạng che: ``••••`` + 4 ký tự cuối. Không bao giờ là chính secret."""
     if not value or not value.strip():
         return ""
     stripped = value.strip()
@@ -120,21 +118,67 @@ def unset_key(env_name: str, env: EnvFile | None = None) -> bool:
     return True
 
 
+def _scanner_image_present() -> bool:
+    """True when Docker has the image for isolated Dependency-Check."""
+    from vulnscan.infra.full_scan import IMAGE
+    from vulnscan.scanners.process import run_command
+
+    try:
+        return run_command(["docker", "image", "inspect", IMAGE], timeout=10).succeeded
+    except OSError:
+        return False
+
+
 def probe_tools(with_versions: bool = False) -> list[dict[str, Any]]:
-    """Fast tool health: ``which`` on PATH; versions only when asked."""
+    """Fast tool health: ``which`` on PATH; versions only when asked.
+
+    Dependency-Check also counts as available when Docker has the
+    scanner image, because full-profile scans run them in that container.
+    """
     from vulnscan.scanners.base import AdapterRegistry
     from vulnscan.scanners.platform import which
 
     registry = AdapterRegistry.default()
-    order = ["semgrep", "gitleaks", "spotbugs", "owasp-dependency-check"]
+    order = ["semgrep", "native-hunt", "gitleaks", "trivy", "owasp-dependency-check", "codeql"]
     out: list[dict[str, Any]] = []
+    image: bool | None = None
     for name in order:
         adapter = registry.get(name)
         if adapter is None:
             continue
         binary = adapter.binary_name
+        if name == "native-hunt":
+            capability = adapter.capabilities()
+            out.append(
+                {
+                    "tool": name,
+                    "binary": binary,
+                    "path": None,
+                    "available": capability.available,
+                    "version": capability.version if with_versions else None,
+                    "hint": capability.reason,
+                }
+            )
+            continue
         resolved = which(binary)
         version: str | None = None
+        if resolved is None and name == "owasp-dependency-check" and which("docker"):
+            if image is None:
+                image = _scanner_image_present()
+            if image:
+                from vulnscan.infra.full_scan import IMAGE
+
+                out.append(
+                    {
+                        "tool": name,
+                        "binary": binary,
+                        "path": f"docker:{IMAGE}",
+                        "available": True,
+                        "version": None,
+                        "hint": f"Runs in the {IMAGE} container for full profile scans",
+                    }
+                )
+                continue
         if resolved is not None and with_versions:
             try:
                 from vulnscan.scanners.tool_versions import probe_version
@@ -162,30 +206,42 @@ def probe_tools(with_versions: bool = False) -> list[dict[str, Any]]:
 
 
 def aggregate_usage(runs: list[dict[str, Any]]) -> dict[str, Any]:
-    """Sum ``ai_usage`` summaries persisted in run result blobs."""
-    total_spent = 0.0
-    by_provider: dict[str, float] = {}
+    """Sum provider-reported token counts across stored runs.
+
+    Providers and models are BYOK with their own per-token prices, so no cost is
+    computed. Missing counts in runs with model calls make the corresponding
+    total unavailable, rather than presenting a partial sum as a complete total.
+    """
+    totals: dict[str, Any] = {
+        "requests": 0,
+        "prompt_tokens": None,
+        "completion_tokens": None,
+        "total_tokens": None,
+    }
+    incomplete: set[str] = set()
     for snapshot in runs:
         usage = snapshot.get("ai_usage") or {}
         if not isinstance(usage, dict):
             continue
-        spent = usage.get("total_spent")
-        try:
-            total_spent += float(spent or 0.0)
-        except (TypeError, ValueError):
-            pass
-        for key, value in usage.items():
-            if key.startswith("spent_"):
-                provider = key[len("spent_") :]
-                try:
-                    by_provider[provider] = by_provider.get(provider, 0.0) + float(value or 0.0)
-                except (TypeError, ValueError):
-                    continue
-    total_spent = round(total_spent, 6)
-    available = round(max(0.0, BUDGET_TOTAL_USD - total_spent), 6)
-    return {
-        "total_budget": BUDGET_TOTAL_USD,
-        "total_spent": total_spent,
-        "available": available,
-        "by_provider": by_provider,
-    }
+        for name, total in totals.items():
+            value = usage.get(name)
+            if type(value) is int and value >= 0:
+                totals[name] = (total or 0) + value
+            elif name != "requests" and usage.get("requests", 0):
+                incomplete.add(name)
+        reported, requests = usage.get("usage_reported_requests"), usage.get("requests")
+        if type(reported) is int and type(requests) is int and reported < requests:
+            incomplete.update(("prompt_tokens", "completion_tokens", "total_tokens"))
+        for call in snapshot.get("model_calls") or []:
+            raw = call.get("usage") or {}
+            for name in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                value = raw.get(name)
+                if name == "total_tokens" and value is None:
+                    prompt, completion = raw.get("prompt_tokens"), raw.get("completion_tokens")
+                    if type(prompt) is int and type(completion) is int:
+                        value = prompt + completion
+                if type(value) is not int or value < 0:
+                    incomplete.add(name)
+    for name in incomplete:
+        totals[name] = None
+    return totals

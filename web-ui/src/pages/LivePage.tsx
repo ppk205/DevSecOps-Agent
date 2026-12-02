@@ -17,6 +17,8 @@ import type {
   ScanEvent,
 } from "../api/types";
 import { EmptyState } from "../components/EmptyState";
+import { CvssSummary } from "../components/CvssSummary";
+import { ProvenanceChip, provenanceOf } from "../components/ProvenanceChip";
 import { SeverityBadge } from "../components/SeverityBadge";
 import { StripeDivider } from "../components/StripeDivider";
 import { onTabListKeyDown } from "../components/Tabs";
@@ -143,7 +145,7 @@ export function LivePage() {
       try {
         dock.scrollTop = dock.scrollHeight;
       } catch {
-        // jsdom has no layout — ignore.
+        // jsdom không có bố cục layout — bỏ qua.
       }
     }
   }, [streamed, autoScroll, paused]);
@@ -205,12 +207,12 @@ export function LivePage() {
     for (const item of items) {
       for (const tool of item.scanners) tally.set(tool, (tally.get(tool) ?? 0) + 1);
     }
-    // Include every tool that actually ran (even with 0 findings, e.g. a
-    // dependency scanner with a clean manifest) so ran ≠ found stays visible.
+    // Bao gồm mọi công cụ đã thực sự chạy (ngay cả khi có 0 finding, ví dụ
+    // dependency scanner với manifest sạch) để ran ≠ found luôn hiển thị rõ.
     const ran = new Set<string>();
     for (const s of live.data?.stages ?? []) {
       const name = String(s.name ?? "");
-      if (["semgrep", "gitleaks", "spotbugs", "owasp-dependency-check"].includes(name)) {
+      if (["native-hunt"].includes(name)) {
         ran.add(name);
       }
     }
@@ -341,6 +343,45 @@ export function LivePage() {
         </p>
       )}
 
+      {live.data && (
+        <div className="mb-6 grid gap-4 sm:grid-cols-2">
+          <section className="border border-hairline px-4 py-3">
+            <h2 className="label-m text-xs text-muted">{en.live.scenario}</h2>
+            <p className="mt-1 text-sm text-ink">
+              {live.data.scenario?.profile && `${live.data.scenario.profile.toUpperCase()} · `}
+              {live.data.scenario?.mode === "hunt" ? en.live.huntScenario
+                : live.data.scenario?.mode === "deterministic" ? en.live.deterministicScenario
+                : en.live.unknownScenario}
+            </p>
+            <ul className="mt-2 space-y-1 text-sm text-body">
+              {live.data.scenario?.laya === true && <li>{en.live.layaAutomatic}</li>}
+              {live.data.scenario?.laya === false && <li>{en.live.layaDisabled}</li>}
+              {live.data.scenario?.ai_review && (
+                <li>
+                  {en.live.aiReviewEnabled}
+                  {live.data.scenario.max_ai_findings != null
+                    && ` · ${live.data.scenario.max_ai_findings} ${en.live.findings}`}
+                </li>
+              )}
+              {live.data.scenario?.ai_report && <li>{en.live.aiReportEnabled}</li>}
+            </ul>
+          </section>
+          <section className="border border-hairline px-4 py-3">
+            <h2 className="label-m text-xs text-muted">{en.live.outputs}</h2>
+            <dl className="mt-1 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-sm text-body">
+              <dt>{en.live.policyGate}</dt><dd>{live.data.gate}</dd>
+              <dt>{en.live.findings}</dt><dd>{live.data.counts.total}</dd>
+              <dt>{en.live.layaOutput}</dt>
+              <dd aria-live="polite">
+                {redactSecrets(live.data.stages.find((stage) => stage.name === "laya_batch_routing")?.message || "—")}
+              </dd>
+              <dt>{en.live.reportOutput}</dt>
+              <dd>{live.data.stages.find((stage) => stage.name === "final_report")?.status || "—"}</dd>
+            </dl>
+          </section>
+        </div>
+      )}
+
       {(connection === "reconnecting" || connection === "polling") && (
         <div
           data-testid="reconnect-banner"
@@ -363,6 +404,12 @@ export function LivePage() {
           {LIVE_NODES.map((node) => {
             const nodeStatus = statuses[node.key];
             const selected = selectedNode === node.key;
+            const tone =
+              nodeStatus === "running" ? "text-ink"
+              : nodeStatus === "completed" ? "text-success"
+              : nodeStatus === "partial" ? "text-warning"
+              : nodeStatus === "failed" ? "text-[#e22718]"
+              : "text-muted";
             return (
               <div key={node.key} role="listitem">
               <button
@@ -372,10 +419,15 @@ export function LivePage() {
                 onClick={() => setSelectedNode((prev) => (prev === node.key ? null : node.key))}
                 className={`w-full border p-3 text-left transition-colors duration-150 ease-out ${
                   selected ? "border-ink" : "border-hairline"
-                } bg-soft hover:border-body`}
+                } ${nodeStatus === "running" ? "bg-soft" : ""} hover:border-body`}
               >
-                <div className="label-m text-[11px] text-ink">{node.label}</div>
-                <div className="mt-1 text-[11px] uppercase tracking-widest text-muted">{nodeStatus}</div>
+                <div className="flex items-center justify-between gap-1">
+                  <div className={`label-m text-[11px] ${tone}`}>{node.label}</div>
+                  {nodeStatus === "running" && (
+                    <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-ink" />
+                  )}
+                </div>
+                <div className={`mt-1 text-[11px] uppercase tracking-widest ${tone}`}>{nodeStatus}</div>
                 <div
                   aria-hidden
                   className={`mt-2 h-1 w-full ${nodeStatus === "running" ? "stage-running" : "bg-hairline"}`}
@@ -450,9 +502,23 @@ export function LivePage() {
             ) : (
               <ul className="space-y-2">
                 {scannerLanes.map(([tool, count]) => (
-                  <li key={tool} className="flex items-center justify-between text-sm">
-                    <span className="font-mono text-body">{tool}</span>
-                    <span className="text-ink">{count}</span>
+                  <li key={tool} className="flex items-center justify-between gap-2 text-sm">
+                    <span className="flex min-w-0 items-center gap-2">
+                      <span
+                        aria-hidden
+                        className={`h-2 w-2 shrink-0 rounded-full ${
+                          tool === "native-hunt"
+                            ? "bg-[#8b5cf6]"
+                            : count > 0
+                              ? "bg-warning"
+                              : "bg-success"
+                        }`}
+                      />
+                      <span className="truncate font-mono text-body" title={tool}>
+                        {tool}
+                      </span>
+                    </span>
+                    <span className="font-mono text-ink">{count}</span>
                   </li>
                 ))}
               </ul>
@@ -509,8 +575,7 @@ export function LivePage() {
                 </div>
                 {assessment.cvss && (
                   <p data-testid="cvss-vector" className="mt-1 font-mono text-xs text-body">
-                    {assessment.cvss.vector}
-                    {typeof assessment.cvss.base_score === "number" ? ` · ${assessment.cvss.base_score}` : ""}
+                    <CvssSummary cvss={assessment.cvss} />
                   </p>
                 )}
                 {assessment.rationale && (
@@ -519,6 +584,12 @@ export function LivePage() {
               </div>
             ))}
             <h3 className="label-m mb-2 mt-6 text-[11px] text-muted">{en.live.modelCandidates}</h3>
+            {huntCandidates.length > 0 && (
+              <p data-testid="hunt-verdict-summary" className="mb-2 font-mono text-xs text-body">
+                {huntCandidates.filter((c) => c.verdict === "agreed").length} corroborated ·{" "}
+                {huntCandidates.filter((c) => c.verdict !== "agreed").length} model-only
+              </p>
+            )}
             {huntCandidates.length === 0 ? (
               <p className="text-sm text-muted">{en.live.noModelCandidates}</p>
             ) : (
@@ -603,7 +674,10 @@ export function LivePage() {
                   <div className="flex items-center gap-2">
                     <SeverityBadge severity={item.severity} />
                     <span className="font-mono text-xs text-muted">{item.id}</span>
-                    <span className="label-m ml-auto text-[10px] text-muted">{item.status}</span>
+                    <span className="ml-auto flex items-center gap-2">
+                      <ProvenanceChip value={provenanceOf(item)} />
+                      <span className="label-m text-[10px] text-muted">{item.status}</span>
+                    </span>
                   </div>
                   <p className="mt-1 text-sm text-ink">{item.title}</p>
                   <p className="mt-1 font-mono text-xs text-muted">

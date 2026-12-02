@@ -1,4 +1,4 @@
-"""Typer CLI entry point (devsecops-agent command)."""
+"""Điểm vào Typer CLI (lệnh devsecops-agent)."""
 
 from __future__ import annotations
 
@@ -9,8 +9,11 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from ..storage.database import get_session, init_db
 from ..storage.models import RunORM, TargetORM
+from .notifications import app as notifications_app
 
 app = typer.Typer(help="DevSecOps-Agent: automated vulnerability scanning.")
+
+app.add_typer(notifications_app, name="notifications")
 
 
 @app.callback(invoke_without_command=True)
@@ -33,7 +36,7 @@ def root(
 
 @app.command("db-init")
 def db_init(db_path: str = typer.Option("vulnscan.db", help="SQLite file path.")) -> None:
-    """Create all database tables."""
+    """Tạo tất cả các bảng cơ sở dữ liệu."""
     init_db(db_path)
     typer.echo(f"Initialized database at {db_path}")
 
@@ -44,7 +47,7 @@ def target_add(
     commit: str = typer.Argument(..., help="Pinned commit SHA (never 'HEAD')."),
     db_path: str = typer.Option("vulnscan.db", help="SQLite file path."),
 ) -> None:
-    """Register a scan target."""
+    """Đăng ký một mục tiêu quét."""
     init_db(db_path)
     with get_session(db_path) as session:
         target = TargetORM(repository_url=url, commit_sha=commit)
@@ -55,7 +58,7 @@ def target_add(
 
 @app.command("target-list")
 def target_list(db_path: str = typer.Option("vulnscan.db", help="SQLite file path.")) -> None:
-    """List registered targets."""
+    """Liệt kê các mục tiêu đã đăng ký."""
     init_db(db_path)
     with get_session(db_path) as session:
         for t in session.query(TargetORM).order_by(TargetORM.id).all():
@@ -67,7 +70,7 @@ def scan_status(
     run_id: str = typer.Argument(..., help="Public run ID or integer database ID."),
     db_path: str = typer.Option("vulnscan.db", "--db-path"),
 ) -> None:
-    """Show the status of a retained scan."""
+    """Hiển thị trạng thái của một lượt quét đã lưu giữ."""
     from ..core.scan_service import ScanService
 
     try:
@@ -80,7 +83,7 @@ def scan_status(
 
 @app.command("scan-list")
 def scan_list(db_path: str = typer.Option("vulnscan.db", help="SQLite file path.")) -> None:
-    """List scan runs (newest first)."""
+    """Liệt kê các lần chạy quét (mới nhất trước)."""
     init_db(db_path)
     with get_session(db_path) as session:
         for r in session.query(RunORM).order_by(RunORM.id.desc()).all():
@@ -119,14 +122,20 @@ def scan_run(
     max_ai_findings: int | None = typer.Option(
         None, "--max-ai-findings", help="Cap on model-reviewed findings per run."
     ),
+    max_model_requests: int | None = typer.Option(
+        None,
+        "--max-model-requests",
+        min=0,
+        help="Cap on provider HTTP attempts per run, including retries.",
+    ),
     mode: str | None = typer.Option(
         None, "--mode", help="Scan mode: hunt (default) or deterministic."
     ),
 ) -> None:
-    """Scan any repository (URL or local path) and enforce policy."""
+    """Quét bất kỳ kho lưu trữ nào (URL hoặc đường dẫn cục bộ) và thực thi chính sách."""
     from pathlib import Path
 
-    from ..core.config import resolve_config
+    from ..core.config import resolve_config, resolve_model_config
     from ..core.scan_service import ScanService
     from ..core.security import sanitize
     from ..core.source import resolve_source
@@ -147,10 +156,12 @@ def scan_run(
             provider_model=model,
             ai_report=ai_report,
             max_ai_findings=max_ai_findings,
+            max_model_requests=max_model_requests,
             mode=mode,
         )
         if not json_output:
             typer.echo(f"Resolving target: {checkout}")
+        config = resolve_model_config(config)
         source = resolve_source(checkout, workdir, commit=commit)
         if not json_output:
             typer.echo(f"Repository: {source.repo_url}\nCommit: {source.commit}")
@@ -173,13 +184,29 @@ def scan_run(
             result["errors"].append(
                 "Summary could not be written; check output directory permissions"
             )
+    if not json_output:
+        import sys
+
+        receipts = result.get("notifications", {})
+        if (
+            receipts.get("mode") == "manual"
+            and any(r["status"] == "pending" for r in receipts.get("deliveries", []))
+            and sys.stdin.isatty()
+            and sys.stdout.isatty()
+        ):
+            from .notifications import review_pending
+
+            try:
+                review_pending(db_path, str(result["id"]))
+            except (ValueError, OSError, EOFError):
+                typer.echo("Notifications remain pending; use `notifications review RUN_ID`.")
     typer.echo(json.dumps(result, indent=2))
     raise typer.Exit(code=result["exit_code"])
 
 
 @app.command("tui")
 def tui(db_path: str = typer.Option("vulnscan.db", "--db-path")) -> None:
-    """Open the full-screen terminal interface."""
+    """Mở giao diện terminal toàn màn hình."""
     launch_tui(db_path)
 
 
@@ -191,8 +218,8 @@ def launch_tui(db_path: str = "vulnscan.db") -> None:
     from ..core.native import binary_path
 
     binary = binary_path()
-    # The complete URL/credential workflow lives in Textual. Native UI remains
-    # explicit until those newer surfaces have native parity (C-04, FR-71).
+    # Quy trình URL/thông tin xác thực đầy đủ nằm trong Textual. UI native vẫn
+    # tường minh cho đến khi các bề mặt mới hơn này đạt sự tương đương native (C-04, FR-71).
     if (
         binary
         and os.environ.get("DEVSECOPS_NATIVE") == "go"
@@ -219,7 +246,7 @@ def env_set(
         "", "--value", help="Value to store (prompted securely when omitted)."
     ),
 ) -> None:
-    """Save an API key to the project .env file (permissions 0600)."""
+    """Lưu một API key vào tệp .env của dự án (phân quyền 0600)."""
     import getpass
 
     from ..infra.envfile import EnvFile
@@ -239,7 +266,7 @@ def env_set(
 
 @env_app.command("list")
 def env_list() -> None:
-    """List stored key names (values are never printed)."""
+    """Liệt kê các tên key đã lưu (giá trị không bao giờ được in ra)."""
     import os
 
     from ..infra.envfile import EnvFile, mask_secret
@@ -256,7 +283,7 @@ def env_list() -> None:
 
 @env_app.command("path")
 def env_path() -> None:
-    """Print the .env file location in use."""
+    """In ra vị trí tệp .env đang được sử dụng."""
     from ..infra.envfile import EnvFile
 
     typer.echo(str(EnvFile().path))
@@ -266,7 +293,7 @@ def env_path() -> None:
 def env_unset(
     name: str = typer.Argument(..., help="Variable name to remove from .env."),
 ) -> None:
-    """Remove a key from the project .env file."""
+    """Xóa một key khỏi tệp .env của dự án."""
     from pathlib import Path
 
     from ..infra.envfile import EnvFile
@@ -290,42 +317,124 @@ def env_unset(
 @app.command("provider-add")
 def provider_add(
     profile_id: str = typer.Option(..., "--id", help="Stable profile slug, e.g. 'kios-free'."),
-    base_url: str = typer.Option(..., "--base-url", help="Chat Completions endpoint."),
+    base_url: str = typer.Option(..., "--base-url", help="Chat Completions or v0 API endpoint."),
     api_key_env: str = typer.Option(..., "--api-key-env", help="Env var holding the key (BYOK)."),
     label: str = typer.Option("", "--label", help="Human-readable label."),
     models: str = typer.Option("", "--models", help="Comma-separated allowed model ids."),
     default_model: str | None = typer.Option(None, "--default-model"),
+    protocol: str | None = typer.Option(
+        None,
+        "--protocol",
+        help="Wire protocol (openai_compatible, v0_platform_api, ...). Auto-detects api.v0.dev.",
+    ),
 ) -> None:
-    """Register a BYOK provider profile (key stays in env, never on disk)."""
+    """Đăng ký hồ sơ provider BYOK (key giữ trong env, không bao giờ lưu trên đĩa)."""
+    from urllib.parse import urlparse
+
     from ..contracts.enums import ProviderProtocol
     from ..contracts.provider import ProviderProfile
     from ..providers.profile_store import save_profile
+
+    if protocol:
+        resolved_protocol = ProviderProtocol(protocol)
+    elif (urlparse(base_url).hostname or "").lower() == "api.v0.dev":
+        resolved_protocol = ProviderProtocol.V0_PLATFORM_API
+    else:
+        resolved_protocol = ProviderProtocol.OPENAI_COMPATIBLE
 
     model_list = [m.strip() for m in models.split(",") if m.strip()]
     profile = ProviderProfile(
         id=profile_id,
         label=label or profile_id,
-        protocol=ProviderProtocol.OPENAI_COMPATIBLE,
+        protocol=resolved_protocol,
         base_url=base_url,
         api_key_env=api_key_env,
         models=model_list,
         default_model=default_model or (next(iter(model_list), None)),
     )
     path = save_profile(profile)
-    typer.echo(f"provider profile saved: {path} (set {api_key_env} in env before scanning)")
+    typer.echo(
+        f"provider profile saved: {path} (protocol={resolved_protocol.value}; "
+        f"set {api_key_env} in env before scanning)"
+    )
+
+
+@app.command("provider-setup")
+def provider_setup() -> None:
+    """Interactively configure an OpenAI-compatible provider and its key."""
+    import re
+
+    from pydantic import ValidationError
+
+    from ..contracts.enums import ProviderProtocol
+    from ..contracts.provider import ProviderProfile
+    from ..infra.envfile import EnvFile
+    from ..providers.profile_store import load_profile, save_profile
+
+    typer.echo("Set up a provider for AI stages. No network request will be made.")
+    profile_id = typer.prompt("Profile ID (lowercase letters, digits and hyphens)").strip()
+    base_url = typer.prompt(
+        "OpenAI-compatible base URL (for example https://example.com/v1)"
+    ).strip()
+    model = typer.prompt("Model ID").strip()
+    key_name = typer.prompt("API key environment variable name").strip()
+    if not base_url or not model or not re.fullmatch(r"[A-Z_][A-Z0-9_]*", key_name):
+        typer.echo(
+            "Enter an endpoint, model, and valid uppercase environment variable name.", err=True
+        )
+        raise typer.Exit(1)
+    try:
+        profile = ProviderProfile(
+            id=profile_id,
+            label=profile_id,
+            protocol=ProviderProtocol.OPENAI_COMPATIBLE,
+            base_url=base_url,
+            api_key_env=key_name,
+            models=[model],
+            default_model=model,
+        )
+    except ValidationError:
+        typer.echo(
+            "Invalid profile ID: use 3–64 lowercase letters, digits or hyphens, starting with a letter.",
+            err=True,
+        )
+        raise typer.Exit(1) from None
+    try:
+        load_profile(profile_id)
+    except FileNotFoundError:
+        pass
+    else:
+        typer.echo(
+            "Profile already exists. Use a different ID or provider-add to update it.", err=True
+        )
+        raise typer.Exit(1)
+    env = EnvFile()
+    if env.is_configured(key_name):
+        typer.echo(f"{key_name} is already configured; the existing key will be used.")
+    else:
+        key = typer.prompt("API key", hide_input=True)
+        try:
+            env.set(key_name, key)
+        except ValueError as exc:
+            typer.echo(f"Could not save key: {exc}", err=True)
+            raise typer.Exit(1) from None
+    save_profile(profile)
+    typer.echo(
+        f"Provider {profile_id} saved with model {model}. Use --provider {profile_id} when scanning."
+    )
 
 
 @app.command("serve")
 def serve(host: str = "127.0.0.1", port: int = 8000, db_path: str = "vulnscan.db") -> None:
-    """Serve the existing local dashboard against the shared scan history."""
+    """Khởi chạy dashboard cục bộ hiện có dựa trên lịch sử quét dùng chung."""
     import uvicorn
 
     from ..infra.envfile import EnvFile
     from ..storage.database import get_engine
     from ..web.app import create_app
 
-    # Web scans auto-resolve the default provider from the process env;
-    # load saved project-local keys so a restart does not lose them.
+    # Quét Web tự động phân giải provider mặc định từ biến môi trường của tiến trình;
+    # tải các key cục bộ đã lưu của dự án để việc khởi động lại không làm mất chúng.
     EnvFile().load_into_environ()
     if host not in {"127.0.0.1", "localhost", "::1"}:
         raise typer.BadParameter("The dashboard must bind to localhost")
@@ -336,7 +445,7 @@ def serve(host: str = "127.0.0.1", port: int = 8000, db_path: str = "vulnscan.db
 def scan_export(
     run_id: str, fmt: str = "json", out: str = "artifacts", db_path: str = "vulnscan.db"
 ) -> None:
-    """Export retained evidence without rerunning scanners."""
+    """Xuất bằng chứng đã lưu giữ mà không cần chạy lại các scanner."""
     from ..contracts import ExportFormat
     from ..core.scan_service import ScanService
 
@@ -363,9 +472,9 @@ def scan_retry(run_id: str, db_path: str = "vulnscan.db") -> None:
 def laya_config(
     config_path: str = typer.Option("config/laya.json", help="Laya config JSON path."),
 ) -> None:
-    """Show the resolved Laya decision-routing configuration.
+    """Hiển thị cấu hình định tuyến quyết định Laya đã phân giải.
 
-    Advisory only: the resolved config can never enable status authority.
+    Chỉ mang tính cố vấn: cấu hình đã phân giải không bao giờ có thể cấp quyền thay đổi trạng thái.
     """
     from ..decisions.config import load_config
 
@@ -385,7 +494,7 @@ def laya_check(
     ),
     model: str = typer.Option("convaiinnovations/laya", help="Model id or local path."),
 ) -> None:
-    """Check whether the optional Laya dependency is usable locally."""
+    """Kiểm tra xem phần phụ thuộc tùy chọn Laya có khả dụng cục bộ hay không."""
     try:
         import importlib
 
@@ -418,10 +527,10 @@ def laya_evaluate(
     truth: str = typer.Option(..., "--truth", help="Ground-truth JSON for evaluator grading."),
     out: str = typer.Option("", "--out", help="Optional path to write the experiment record."),
 ) -> None:
-    """Grade one run's advisory routing against evaluator ground truth.
+    """Chấm điểm định tuyến cố vấn của một lượt chạy so với ground truth của evaluator.
 
-    The ground-truth file is the only answer key. Finding statuses are never
-    consulted, so the advisory layer cannot grade itself.
+    Tệp ground-truth là đáp án duy nhất. Trạng thái của các finding không bao giờ
+    được tham chiếu, do đó lớp cố vấn không thể tự chấm điểm cho chính mình.
     """
     from pathlib import Path as _Path
 
@@ -445,7 +554,7 @@ def laya_evaluate(
 def evidence_manifest(
     out: str = typer.Option("", "--out", help="Optional path to write the manifest."),
 ) -> None:
-    """Build the handover evidence manifest with checksums and open blockers."""
+    """Xây dựng manifest bằng chứng bàn giao với mã kiểm tra checksum và các blocker đang mở."""
     from pathlib import Path as _Path
 
     from ..evaluation.manifest import build_manifest
@@ -468,8 +577,13 @@ def evidence_manifest(
     typer.echo(rendered)
 
 
+from .tool_scan import tool_scan_app
+
+app.add_typer(tool_scan_app, name="tool-scan")
+
+
 def main() -> None:
-    """Console-script entry point (pyproject: vulnscan.cli.main:main)."""
+    """Điểm vào console-script (pyproject: vulnscan.cli.main:main)."""
     import os
     import subprocess
     import sys

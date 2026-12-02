@@ -1,4 +1,4 @@
-"""Versioned shared configuration (DR-10)."""
+"""Cấu hình dùng chung được đánh phiên bản (DR-10)."""
 
 from __future__ import annotations
 
@@ -12,11 +12,12 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from vulnscan.contracts import ScanSpecification, ToolConfig, ToolName
 
 PROFILES = {
-    "fast": [ToolName.SEMGREP, ToolName.GITLEAKS],
+    "fast": [ToolName.NATIVE_HUNT, ToolName.SEMGREP, ToolName.GITLEAKS],
     "full": [
+        ToolName.NATIVE_HUNT,
         ToolName.SEMGREP,
         ToolName.GITLEAKS,
-        ToolName.SPOTBUGS,
+        ToolName.TRIVY,
         ToolName.OWASP_DEPENDENCY_CHECK,
     ],
 }
@@ -40,6 +41,7 @@ class ScanConfig(BaseModel):
     provider_model: str | None = None
     ai_report: bool = False
     max_ai_findings: int = Field(default=10, ge=1, le=500)
+    max_model_requests: int | None = Field(default=None, ge=0)
     mode: Literal["deterministic", "hunt"] = "hunt"
     tools: list[str] | None = Field(
         default=None,
@@ -96,3 +98,33 @@ def resolve_config(
     except ValidationError as exc:
         fields = ", ".join(".".join(str(p) for p in e["loc"]) for e in exc.errors())
         raise ValueError(f"Invalid scan configuration fields: {fields}") from None
+
+
+def resolve_model_config(config: ScanConfig) -> ScanConfig:
+    """Resolve an explicitly enabled model stage without changing offline defaults."""
+    if config.ci:
+        return config.model_copy(
+            update={"mode": "deterministic", "ai_review": False, "ai_report": False}
+        )
+    if config.mode != "hunt" and not config.ai_review and not config.ai_report:
+        return config
+    from vulnscan.infra.envfile import EnvFile
+    from vulnscan.providers.profile_store import default_profile, load_profile
+
+    EnvFile().load_into_environ()
+    try:
+        profile = (
+            load_profile(config.provider_profile) if config.provider_profile else default_profile()
+        )
+    except (FileNotFoundError, ValueError):
+        return config
+    if profile is None:
+        return config
+    return config.model_copy(
+        update={
+            "provider_profile": profile.id,
+            "provider_model": config.provider_model
+            or profile.default_model
+            or next(iter(profile.models), None),
+        }
+    )

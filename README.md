@@ -1,27 +1,31 @@
 # DevSecOps-Agent
 
-Automated vulnerability scanning and severity assessment for **web projects**
-— **Java/Servlet/JSP, JavaScript/TypeScript, Python, and PHP** — powered by a
-multi-scanner pipeline with model-first hunting, Agentic AI analysis,
-independent mechanical verification, an AI-written final report, and
-AI-generated fix proposals. Single-user, local-only: everything runs on your
-machine, API keys stay in your shell and never in the repo.
+Source analysis for **Java/Servlet/JSP, JavaScript/TypeScript, Python and PHP**.
+The application combines the native-hunt analyzer, scanner baselines, AI support
+for investigation, independent validation, reports and fix proposals. It runs
+as a single-user local application. Enabled AI stages can send source excerpts
+to the configured provider. Keys use masked entry and local environment storage;
+profiles contain credential variable references.
 
-```
-CLI (Typer) ─┬─ deterministic lane ──────────────────────────────┐
-             │                                                    ▼
-             │   static scanners ─► normalize/dedup ─► Laya routing ─► AI review ─► validator ─► report
-             │                                                    ▲                      │
-             └─ hunt lane ───────────────────────────────────────┘                      ▼
-                model multi-pass hunt (per language family + generic + logic)
-                  ─► scanners verify ─► compare ─► model-only promotion      fix proposals
-                                                                                 (diff → overlay → rescan)
+```text
+CLI / Textual TUI / web UI / Go TUI
+  intake
+    -> model Hunt with a provider can dispatch targeted scanners on the snapshot
+    -> deterministic mode or Hunt fallback uses the configured scanner profile
+    -> normalize and dedup -> Laya routing (advisory)
+    -> only when the hunt returned candidates:
+         Laya candidate check -> compare -> promote model-only candidates
+    -> targeted AI review -> independent validation -> AI narrative report
+    -> policy gate -> report exports -> optional notifications
+
+Separate action: fix proposal -> isolated overlay -> verify private file copies
 ```
 
 ## Quickstart
 
-Prerequisites: Python 3.11+, Git, Node 18+ (web UI only). Java 11+ only if
-you want the DEEP profile (SpotBugs). Semgrep and Gitleaks resolve via `PATH`
+Prerequisites: Python 3.11+, Node 18+ (web UI only). Git is needed for URLs,
+commit verification and CI; plain local folders work without it. The DEEP
+profile adds Trivy and Dependency-Check. Semgrep and Gitleaks resolve via `PATH`
 with a `sys.prefix` fallback (`pip install semgrep`, Gitleaks binary next to
 the venv).
 
@@ -35,7 +39,7 @@ uv sync --frozen --extra dev --extra scanners --extra laya
 
 # 1) Scan from the terminal (deterministic, no key needed)
 devsecops-agent scan-run --checkout /path/to/repo --out artifacts/demo \
-  --profile fast --db-path scans.db --allow-dirty
+  --profile fast --db-path scans.db --allow-dirty --mode deterministic --no-laya
 
 # 2) Or use the web UI
 devsecops-agent serve --host 127.0.0.1 --port 8000   # backend
@@ -45,6 +49,26 @@ cd web-ui && npm install && npm run dev               # http://localhost:5173/ap
 Open `http://localhost:5173/app/scans/new`, pick a repo, press **Start scan**,
 watch the **Live** rail turn green.
 
+### One-command launch
+
+`ci/launch.py` installs what is missing, then starts the app. It uses only the
+standard library, so any Python 3.11+ can run it before `.venv` exists.
+
+```bash
+python ci/launch.py               # web UI at http://127.0.0.1:8000/app/
+python ci/launch.py go tui        # Go CLI/TUI; any Go CLI arguments work
+python ci/launch.py cli scan-list # Python CLI
+```
+
+On each launch it runs `uv sync --frozen --inexact --extra scanners` (installed
+extras such as `dev` are kept). It runs `npm ci` and `npm run build` when
+`web-ui/` sources are newer than the build. It rebuilds `bin/devsecops-agent-go`
+when Go sources changed, using `go` from `PATH` or `.tools/go`. If Gitleaks is
+missing, it downloads the pinned 8.24.2 release and checks its SHA-256 before
+placing it in the virtualenv's script folder. It needs `uv`, Node 18+ for the
+web UI and a Go SDK only when the Go binary must be rebuilt. It does not install
+Java, SpotBugs, Dependency-Check, CodeQL or the `laya` extra.
+
 The terminal opens in **Workspace**. Choose a checkout and profile, expand
 Advanced options when needed, then press **Ctrl+E** to review and **Ctrl+S** to
 start. **Ctrl+K** opens the action menu. Review and finding details scroll with
@@ -53,65 +77,109 @@ arrow/page keys; **V** shows raw details. See the
 
 The default Textual workspace retains repository URL input, pinned commits,
 clone-cache settings and the API Keys tab. Set `DEVSECOPS_NATIVE=go` to use the
-native TUI for local checkouts; `DEVSECOPS_NATIVE=python` selects Python for
+native TUI for repository URLs and local source folders; `DEVSECOPS_NATIVE=python` selects Python for
 all commands. The `devsec` alias is also available.
+
+The native executable in `bin` discovers the project's virtual environment from
+its own location, including when launched from another directory. Set
+`DEVSECOPS_PYTHON` to select a different Python environment with the application
+installed. See [native build and launch](docs/NATIVE-MIGRATION.md#build-and-launch)
+for platform layouts and fallback behavior.
+
+Repository input accepts local paths (including quoted paths with spaces),
+HTTPS/SSH/Git URLs and `owner/repo` shorthand. Existing local folders take
+precedence over shorthand; prefix a path with `./` or `../` to keep it local.
+Plain source folders also work without Git: reports record `no-revision`, the
+reason, and file hashes. Git is required to clone URLs, verify commit pins or
+pass CI source checks. See [source input](docs/NATIVE-MIGRATION.md#source-input).
 
 ## Overview
 
-DevSecOps-Agent is a local application that detects, classifies, and assesses
-vulnerabilities in web projects. It combines conventional static analysis
-tools (Semgrep, SpotBugs/FindSecBugs, OWASP Dependency-Check, Gitleaks) with
-model-first hunting, AI-assisted contextual analysis and CVSS v4.0 severity
-assessments. Every AI-generated conclusion is independently verified through
-mechanical checks.
+DevSecOps-Agent is a local application that detects and reports vulnerabilities
+in web projects. Its own analyzer is native-hunt. Semgrep, SpotBugs/FindSecBugs,
+OWASP Dependency-Check, Gitleaks and CodeQL are integrated adapters and comparison
+baselines. A model can hunt for candidates and propose assessments; those proposals
+go through `IndependentValidator` and human review. The validator requires scoped
+independent evidence for terminal decisions. CVSS proposals use the corrected
+deterministic v4.0 scorer; metric assumptions still require independent checks.
 
-The experimental target is [JVA-bookstore](https://github.com/Moseyuh333/JVA-bookstore) (commit `dd48d1240fdbc3e5b2ffe8b0a2e3ad65e10d57f5`): 97 Java source files, 38 JSP files, Java 11, Maven WAR packaging, PostgreSQL, `javax.servlet`.
+The experimental target is [JVA-bookstore](https://github.com/Moseyuh333/JVA-bookstore) (commit `dd48d1240fdbc3e5b2ffe8b0a2e3ad65e10d57f5`): 101 Java files, 38 JSP files, Java 11, Maven WAR packaging, PostgreSQL, `javax.servlet`.
 
 ## Architecture
 
-```
-┌─────────────────────────────────────────────────────────┐
-│              CLI / PIT WALL Web UI / Go TUI              │
-│         (Typer + React SPA + FastAPI + native Go)        │
-├─────────────────────────────────────────────────────────┤
-│                   Orchestration Layer                    │
-│            (scan lifecycle, queue, retry)                │
-├─────────────────────────────────────────────────────────┤
-│  Deterministic lane        │  Model-first lane (--hunt)  │
-│  Semgrep, Gitleaks,        │  Model hunts (read-only     │
-│  SpotBugs, ODC             │  tools) → scanners verify    │
-├────────────────────────────┴────────────────────────────┤
-│              Normalization & Deduplication               │
-├─────────────────────────────────────────────────────────┤
-│   Laya advisory routing + independent verification      │
-├─────────────────────────────────────────────────────────┤
-│   Targeted AI review (CVSS v4.0) + independent validation│
-├─────────────────────────────────────────────────────────┤
-│          Reporting & Experiment Comparison               │
-│   (JSON, SARIF, HTML, Markdown, CSV, TXT, DOCX)          │
-├─────────────────────────────────────────────────────────┤
-│   Storage: SQLite (SQLAlchemy) + Artifact Files          │
-└─────────────────────────────────────────────────────────┘
+```text
+Clients:  Python CLI, Textual TUI, FastAPI + React web UI, Go CLI/TUI, native dashboard
+Service:  ScanService (scan lifecycle, snapshots, SQLite, retry, cancellation)
+          Go runs hunt and AI stages through the Python service over a JSONL bridge
+
+Stages in execution order (ScanService._run):
+  1. intake                  checkout manifest and source snapshot
+  2. model_hunt              only in hunt mode; skipped without a provider
+  3. scanners                selected tools, each with raw results and coverage
+  4. normalization           grouped findings
+  5. laya_batch_routing      advisory; routes scanner findings only
+  6. laya_verification       hunt with candidates only
+  7. model_scanner_compare   hunt with candidates only; file, line +/-3, CWE
+  8. promotion               hunt with candidates only; model-only candidates
+                             whose source excerpt can be re-read
+  9. targeted_deep_analysis  AI review of at most max_ai_findings findings
+ 10. independent_validation  skipped when no assessment exists
+ 11. final_report            AI narrative; the gate is still pending here
+ 12. policy gate             fail_on, default high
+ 13. exports and notifications
 ```
 
-## Supported Vulnerability Groups (CWE)
+## Vulnerability Groups (CWE)
 
-| CWE ID | Description |
-|--------|-------------|
-| CWE-89 | SQL Injection |
-| CWE-78 | OS Command Injection |
-| CWE-79 | Cross-Site Scripting (XSS) |
-| CWE-22 | Path Traversal |
-| CWE-434 | Unrestricted File Upload |
-| CWE-918 | Server-Side Request Forgery (SSRF) |
-| CWE-611 | XML External Entity (XXE) |
-| CWE-502 | Deserialization of Untrusted Data |
-| CWE-798 | Hard-coded Credentials |
-| CWE-327 | Broken or Risky Cryptographic Algorithm |
-| CWE-330 | Use of Insufficiently Random Values |
-| CWE-862/639 | Missing Authorization / Insecure Direct Object Reference |
+Native-hunt has 142 rules: Java 30, JavaScript/TypeScript 25, PHP 23, Python 23, C# 14,
+Go 13, Ruby 13 and one generic rule (counted from `src/vulnscan/native_hunt/rules/` on
+2026-11-04). `scan-run` runs every language pack but not the generic rule. The table
+below covers the Java, JavaScript/TypeScript, PHP and Python packs. A rule
+existing does not mean it works well; see [Measured Results](#measured-results).
 
-Dependency vulnerabilities (OWASP Dependency-Check) are evaluated separately from source-code findings.
+| CWE | Description | Native-hunt rule families |
+|-----|-------------|---------------------------|
+| CWE-89 | SQL injection | Java, JS/TS, PHP, Python |
+| CWE-78 | OS command injection | Java, JS/TS, PHP, Python |
+| CWE-79 | Cross-site scripting | Java, JS/TS, PHP, Python |
+| CWE-90 | LDAP injection | Java, Python |
+| CWE-643 | XPath injection | Java |
+| CWE-94, CWE-95 | Code injection | 95: JS/TS, PHP, Python; 94: generic |
+| CWE-22 | Path traversal | Java, JS/TS, PHP, Python |
+| CWE-918 | Server-side request forgery | Java, JS/TS, PHP, Python |
+| CWE-601 | Open redirect | Java, JS/TS, PHP, Python |
+| CWE-611 | XML external entity | Java, JS/TS, PHP, Python |
+| CWE-614 | Cookie without Secure | Java |
+| CWE-502 | Unsafe deserialization | Java, JS/TS, PHP, Python |
+| CWE-798 | Hard-coded credentials | Java, JS/TS, PHP, Python |
+| CWE-327 | Weak cryptographic algorithm | Java, JS/TS |
+| CWE-328 | Weak hash | JS/TS, PHP, Python |
+| CWE-330 | Insufficiently random values | Java, JS/TS, PHP, Python |
+| CWE-209, CWE-215 | Information exposure through errors or debug output | 209: Java; 215: Python |
+
+Native-hunt has no rule for CWE-434, CWE-501, CWE-306, CWE-862 or CWE-639. Only the
+model's logic pass can suggest those. Dependency findings (CWE-1395) come only from
+OWASP Dependency-Check or OSV, and are evaluated separately from source findings.
+
+## Measured Results
+
+OWASP Benchmark, measured on 2026-11-04 with no model called. A case counts as flagged
+when an accepted CWE is reported in the case's own file; every tool uses the same rule.
+J is TPR minus FPR, in percent, so 0 equals random guessing. Scoring script, raw output
+and limits are in `evidence/owasp-benchmark-tools-2026-11-04/`.
+
+| Suite | Tool | TPR | FPR | Precision | J |
+|-------|------|-----|-----|-----------|---|
+| Java 1.2 (2,740 cases) | native-hunt | 50.04% | 30.11% | 63.96% | 19.92 |
+| Java 1.2 | Semgrep CE, `p/java` + `p/security-audit` | 86.50% | 38.64% | 70.51% | 47.86 |
+| Java 1.2 | CodeQL 2.27.4 `security-extended` | 100% | 40.08% | 72.71% | 59.92 |
+| Python 0.1 (1,230 cases) | native-hunt | 26.55% | 3.98% | 79.47% | 22.56 |
+| Python 0.1 | Semgrep CE, `p/python` + `p/security-audit` | 29.65% | 11.57% | 59.82% | 18.08 |
+| Python 0.1 | CodeQL 2.27.4 `security-extended` | 25.22% | 19.28% | 43.18% | 5.94 |
+
+On Java, native-hunt reports SQL injection, XSS, LDAP and XPath cases at about the same
+rate whether or not they are vulnerable. AI review and model hunt have no measured
+quality result yet: retained model runs use synthetic providers or found no candidates.
 
 ## Tech Stack
 
@@ -121,80 +189,88 @@ Dependency vulnerabilities (OWASP Dependency-Check) are evaluated separately fro
 - **Database**: SQLite via SQLAlchemy (sync sessions)
 - **CLI**: Typer
 - **HTTP Client**: httpx
-- **Scanners**: Semgrep CE, SpotBugs + FindSecBugs, OWASP Dependency-Check, Gitleaks, CodeQL (experimental)
+- **Analyzer**: native-hunt (regex and intra-file taint, no external binary)
+- **Other scanners**: Semgrep CE, SpotBugs + FindSecBugs, OWASP Dependency-Check, OSV fallback, Gitleaks, CodeQL (opt-in)
 - **AI Provider**: Project-local profiles (`.providers/*.json`, OpenAI-compatible API) + BYOK env keys
 - **Web UI**: React SPA (PIT WALL) served by FastAPI; mock mode for frontend-only work
 - **Build**: Hatchling
 
 ## Project Structure
 
-```
+See the [codebase map](docs/CODEBASE-MAP.md) for file responsibilities, execution
+paths and launch commands, and the [interactive scan pipeline](docs/diagrams/scan-pipeline.html)
+for inputs, processing and outputs. The [remediation and webhook design](docs/superpowers/specs/2026-11-15-remediation-webhook-design.md)
+links the proposed implementation plans.
+
+```text
 DevSecOps-Agent/
-├── src/vulnscan/           # Application source code
-│   ├── agent/              # Agentic loop + read-only code tools
-│   ├── ai/                 # Hunt, review, compare, fix proposals
-│   ├── assessment/         # CVSS v4.0 assessment logic
-│   ├── cli/                # CLI entry points (Typer)
-│   ├── contracts/          # Shared data contracts (findings, enums, providers)
-│   ├── core/               # Scan service, config, manifests, policy gate
-│   ├── decisions/          # Laya router, triage questions, calibration
-│   ├── normalization/      # Finding normalization & deduplication
-│   ├── providers/          # LLM provider abstraction (BYOK profiles)
-│   ├── reporting/          # Report generation (JSON/SARIF/HTML/MD/CSV/TXT/DOCX)
-│   ├── scanners/           # Scanner adapters + bundled rulesets (java/js/py/php)
-│   ├── storage/            # Database models & repositories
-│   ├── training/           # Laya dataset / finetune / evaluate pipeline
-│   ├── verification/       # Independent verification engine
-│   └── web/                # FastAPI backend + PIT WALL SPA contract
-├── tests/                  # Test suite
-│   ├── ai/                 # AI agent tests
-│   ├── analysis/           # Analysis pipeline tests
-│   ├── evaluation/         # Evaluation & accuracy tests
-│   ├── platform/           # Platform integration tests
-│   ├── reporting/          # Report generation tests
-│   ├── sandbox/            # Sandbox execution tests
-│   ├── validation/         # Verification engine tests
-│   └── web/                # Web API tests
-├── docs/                   # Documentation
-├── rules/                  # Semgrep custom rules
-├── prompts/                # AI prompt templates
-├── evaluation/             # Evaluation datasets & benchmarks
-├── harness/                # Test harness & fixtures
-├── infra/                  # Infrastructure configuration
-├── pyproject.toml          # Project metadata & dependencies
-├── LICENSE                 # MIT License
-└── .planning/              # Project planning documents
+├── src/vulnscan/
+│   ├── agent/           # Agent loop and seven read-only model tools
+│   ├── ai/              # Hunt, review, compare, promotion, fix proposals
+│   ├── assessment/      # IndependentValidator and CVSS v4.0 scorer
+│   ├── cli/             # CLI entry points (Typer)
+│   ├── context/         # Source context
+│   ├── contracts/       # Shared data contracts
+│   ├── core/            # ScanService, config, policy gate, RPC, source intake
+│   ├── decisions/       # Laya router, questions, calibration
+│   ├── evaluation/      # Metrics and calibration
+│   ├── infra/           # Credential file, isolated full-profile scans
+│   ├── native_hunt/     # Native-hunt engine, taint logic and rule packs
+│   ├── normalization/   # Finding normalization and deduplication
+│   ├── notifications/   # Telegram and Discord delivery
+│   ├── pipeline/        # Pipeline helpers
+│   ├── providers/       # OpenAI-compatible client and profiles
+│   ├── reporting/       # Report generation
+│   ├── scanners/        # Scanner adapters and bundled Semgrep rules
+│   ├── storage/         # SQLite models and repositories
+│   ├── training/        # Laya dataset, fine-tune and evaluation
+│   ├── tui/             # Textual interface
+│   ├── verification/    # Opt-in HTTP probes
+│   └── web/             # FastAPI backend and legacy Jinja pages
+├── cmd/, internal/      # Go CLI, TUI, bridge and native dashboard
+├── web-ui/              # React web UI
+├── ci/                  # Native build, release and Action helpers
+├── config/              # Shipped Laya and security configuration
+├── docs/                # Requirements, plans and verification records
+├── evidence/            # Retained measurements; never rewritten
+├── tests/               # Tests, one directory per area
+├── pyproject.toml
+└── LICENSE
 ```
+
+`src/vulnscan/harness/` has no tracked implementation on this branch.
 
 ## Scope — what it scans (and what it does not)
 
 | Area | Status |
 |------|--------|
-| Java Servlet/JSP | Full: 25 Semgrep rules (injection incl. LDAP/XPath/XXE/SSRF/log, crypto, cookie/session, open redirect, reflection, error exposure) + SpotBugs + ODC |
-| JavaScript/TypeScript | 20 Semgrep rules (SQLi, NoSQLi, XSS, exec/spawn, eval/implied-eval, ReDoS, JWT, postMessage, CORS, timing compare, weak hash, debug leftover, path traversal) |
-| Python | 20 Semgrep rules (SQLi, LDAPi, XXE, header injection, open redirect, command injection, eval, pickle/dill variants, JWT, TLS-verify-off, debug mode, weak hash, secrets) |
-| PHP | 20 Semgrep rules (SQLi concat, reflected XSS, command injection, XXE, open redirect, create_function, dynamic callable, parse_str/extract pollution, preg /e, phar wrapper, session fixation, JWT, weak random, eval) |
-| Secrets/credentials | Gitleaks, all languages and docs |
-| Java dependencies | OWASP Dependency-Check (DEEP profile), with **OSV.dev fallback** when the binary/NVD is unavailable |
-| Notifications | In-app bell + read/unread feed, optional gate-fail webhook |
-| Targeted verification probes | Opt-in HTTP probes (reflected-XSS canary, SQL-error signatures) as extra evidence — never auto-findings |
-| Model-first hunt (`--mode hunt`) | Multi-pass, one per extension family present (java/js-ts/py/php) + generic fallback for other text + logic pass ON (authZ/session/crypto); findings carry an origin chip (model/scanner/both), model-only candidates land in hunt.json + final report for human review |
-| DAST / runtime attacks | **Not supported** — static analysis only |
-| Auto-remediation | **Not supported** — proposals only, you apply |
-| Other languages (Go, Ruby, C#…) | Generic hunt fallback pass covers any text, but no dedicated rules yet |
+| Java Servlet/JSP | Native-hunt 30 rules on `.java`, `.jsp`, `.jspx`; Semgrep 25 rules; Dependency-Check on `full`. A retained 2026-11-01 run shows Semgrep analyzing 101 Java files and marking all 38 JSP files unsupported. Native-hunt reads JSP by pattern; JSP accuracy is not measured separately. |
+| JavaScript/TypeScript | Native-hunt 25 rules; Semgrep 20 rules. No answer-key measurement yet. |
+| Python | Native-hunt 23 rules; Semgrep 20 rules. Measured on OWASP BenchmarkPython. |
+| PHP | Native-hunt 23 rules; Semgrep 20 rules. No answer-key measurement yet. |
+| Secrets/credentials | Native-hunt CWE-798 rules; Gitleaks when selected. |
+| Java dependencies | OWASP Dependency-Check on `full`, with OSV.dev fallback when the binary or NVD is unavailable. |
+| Notifications | In-app bell plus selectable Telegram/Discord digests. Tested with synthetic HTTP responses, not delivered to the real services. |
+| OWASP/CWE report cross-reference | OWASP Top 10:2025 section from primary and secondary CWE labels, with finding references, status counts and explicit unmapped cases; [report guide](docs/OWASP-REPORTING.md) |
+| Targeted verification probes | Opt-in HTTP probes (reflected-XSS canary, SQL-error signatures) as extra evidence, never findings by themselves. |
+| Model-first hunt (`--mode hunt`) | One pass per extension family present (java/js-ts/py/php), a generic pass for other text, and a logic pass (authZ/session/crypto). Findings carry a `provenance` of `model`, `scanner` or `both`. |
+| DAST / runtime attacks | **Not supported.** |
+| Auto-remediation | **Not supported.** Proposals only; you apply them. |
+| Go, Ruby, C# | Native-hunt 13, 13 and 14 rules, on `.go`, `.rb`, `.erb`, `.cs`, `.cshtml` and `.razor`. Semgrep has no rules for them and records these files as `unsupported`. No answer-key measurement yet. Model hunt has no dedicated pass; the generic pass can read their text. |
+| Kotlin, Rust, Swift and others | No dedicated rules. The generic hunt pass can read their text. |
 
-Every rule is tested both directions: it must fire on its `Vuln*` fixture
-and stay silent on its `Safe*` fixture (`tests/scanners/test_*_rules.py`,
-single batched Semgrep run per language, no cross-language false positives).
+Semgrep rules have `Vuln*` and `Safe*` fixtures (`tests/scanners/test_*_rules.py`). These
+tests need a working Semgrep; in the last recorded Windows run they errored because Semgrep
+crashed on that machine (see [Development](#development)).
 
 ## Installation
 
 ### Prerequisites
 
 - Python 3.11 or later
-- Java 11+ (for Semgrep, SpotBugs, and target application analysis)
+- Java 11+ (only for SpotBugs and target builds)
 - Maven 3.6+ (for target application builds)
-- Git
+- Git (repository URLs, commit verification and CI; optional for plain local folders)
 
 ### Setup
 
@@ -221,28 +297,43 @@ pip install -e ".[dev,scanners]"
 
 ### Configuration
 
-AI keys are **bring-your-own** and never stored in the repo. Register a
-provider profile once, then export the key in your shell:
+Register an OpenAI-compatible Chat Completions profile using your endpoint and
+model name. For guided setup, run `devsecops-agent provider-setup` and enter
+the profile ID, base URL, model ID, environment variable name, and API key.
+The key prompt is hidden. If the variable already has a key, setup keeps it.
+The command does not contact the provider or verify the model.
+
+For scripts, use `provider-add` and `env set`. The following endpoint and model
+are placeholders:
 
 ```bash
-# Register a profile (writes .providers/kios-free.json; gitignored)
-devsecops-agent provider-add --id kios-free --base-url https://kiosapi.com/v1 \
-  --api-key-env KIOS_API_KEY --models beam-free --default-model beam-free
-
-# Export the key for this shell only (never commit it)
-export KIOS_API_KEY='<paste-key-here>'        # git-bash / Linux
-# setx KIOS_API_KEY "<paste-key-here>"         # Windows cmd (new shells)
-
-# Models that must route through a session header (opencode go gateway)
-# declare it in the profile's "headers", e.g. {"x-opencode-session": "..."}
-
-Known-good setups: **KiosAPI free** (3 req/min; reasoning-only models often
-return empty content — prefer instruct models) and **opencode go gateway**
-(`https://opencode.ai/zen/go/v1`, model `iceman-contributor-free` follows
-hunt JSON reliably, no call limit). Free-tier rate limits surface as slow
-stages with backoff, never silent corruption. The Keys page never shows
-secrets back — only the env var name and a masked fingerprint.
+devsecops-agent provider-add --id my-provider \
+  --base-url https://your-provider.example/v1 \
+  --api-key-env MY_PROVIDER_API_KEY --models your-model --default-model your-model
+devsecops-agent env set MY_PROVIDER_API_KEY
 ```
+
+The key command prompts without echoing the value. Native Workspace also has
+masked key entry. Profiles are local JSON under `.providers`; keys can be saved
+through `EnvFile` in the local gitignored `.env`. Profiles and keys resolve from
+the project root when launching inside `bin`. An externally injected process
+value takes precedence. Updating a key loaded from the same local file refreshes
+it for subsequent scans. The application does not encrypt these files.
+Dashboard scans load saved provider credentials before running enabled AI stages.
+
+In the native EXE, select **Hunt** in **Scan mode**, choose a provider profile,
+and optionally enter a model override. Review with **Ctrl+E**, check the provider,
+model and key status, then start with **Ctrl+S**. Hunt includes AI review and the
+final narrative. For review or report support without hunting, keep deterministic
+mode and enable the corresponding controls in Advanced. Saving a key alone does
+not enable native model calls.
+
+**Activity** shows model requests, returned explanations and tool steps as calls
+finish. Open a finding with **Enter** to inspect its retained AI rationale and
+proposed status. Reported token counts are retained; omitted usage is shown as
+unavailable. Monetary cost is not displayed. This is call-level progress; token-by-token
+streaming is not implemented. See [native AI support](docs/NATIVE-MIGRATION.md#ai-support)
+and the [verification record](docs/NATIVE-AI-VERIFICATION-2026-11-04.md).
 
 Scanner binaries resolve via `PATH` with a `sys.prefix` fallback; install them
 once (Semgrep: `pip install semgrep`, Gitleaks/SpotBugs/ODC from their
@@ -253,18 +344,24 @@ upstream releases). Local dirty checkouts require `--allow-dirty`.
 ### CLI
 
 ```bash
-# Deterministic scan (Semgrep + Gitleaks)
+# Model-free scan with native-hunt only (no external binary)
+# native.json: {"schema_version": 1, "tools": ["native-hunt"]}
+devsecops-agent scan-run --checkout /path/to/repo --out artifacts/native \
+  --config native.json --db-path scans.db --allow-dirty --mode deterministic --no-laya
+
+# Model-free scan with the fast profile (native-hunt + Semgrep + Gitleaks)
 devsecops-agent scan-run --checkout /path/to/repo --out artifacts/demo \
-  --profile fast --db-path scans.db --allow-dirty
+  --profile fast --db-path scans.db --allow-dirty --mode deterministic --no-laya
 
 # + targeted AI review and AI-written final report (needs a provider profile)
 devsecops-agent scan-run --checkout /path/to/repo --out artifacts/demo-ai \
-  --ai-review --provider kios-free --model beam-free --max-ai-findings 2 --ai-report
+  --mode deterministic --no-laya --ai-review --provider my-provider \
+  --model your-model --max-ai-findings 2 --ai-report
 
-# Model-first hunt: the model hunts with read-only tools, scanners verify,
-# Laya routes, AI reviews, validator confirms, report is written for humans
+# Model-first hunt: the model hunts with read-only tools, scanners run separately,
+# results are compared, AI reviews, the validator decides, a report is written
 devsecops-agent scan-run --checkout /path/to/repo --out artifacts/demo-hunt \
-  --mode hunt --provider opencode-free --model iceman-contributor-free \
+  --mode hunt --provider my-provider --model your-model \
   --max-ai-findings 5 --ai-report
 
 # Export retained evidence without rerunning scanners
@@ -276,12 +373,14 @@ devsecops-agent serve --host 127.0.0.1 --port 8000
 
 ### Web Dashboard
 
-The legacy Jinja pages (`/`, `/runs/...`). The main interface is the
-PIT WALL SPA below — the dashboard links there.
+The Python server redirects `/` to the PIT WALL SPA at `/app/`. Older
+server-rendered run and finding pages remain available for compatibility;
+the native Go dashboard still uses those templates.
 
 ### Web UI (PIT WALL)
 
-The React SPA at `/app/` (FastAPI serves `web-ui/dist`; legacy Jinja stays at `/`).
+The React SPA is at `/app/` (FastAPI serves `web-ui/dist`). Before building the
+SPA, that route serves the server-rendered registration form.
 
 ```bash
 cd web-ui
@@ -334,32 +433,39 @@ Notes and decisions:
 
 ### Scan Pipeline
 
-Two lanes, one gate:
+This section follows `ScanService._run`. Both modes share one path:
 
-- **Deterministic lane** (`--profile fast|full`): intake → static scanners
-  (Semgrep, Gitleaks, + SpotBugs/ODC on full) → normalization & dedup.
-- **Model-first lane** (`--mode hunt`, default): the model hunts the snapshot
-  in sequential passes — one per extension family present (java/js-ts/py/php,
-  plus a generic pass for any other web-hostable text) + a logic pass
-  (authZ/IDOR/session/crypto, ON by default) — with read-only tools
-  (`list_files`, `grep_code`, `inspect_code`). Scanners verify each candidate
-  → model/scanner comparison → model-only candidates are promoted to findings
-  with a `provenance` chip (`model`/`scanner`/`both`) and get full AI review +
-  validator verdicts. Hunt detail (per-pass counts, trace) lands in `hunt.json`.
+1. **Intake**: checkout manifest and source snapshot.
+2. **Model hunt** (`--mode hunt`, the Python default): the model explores the snapshot in
+   sequential passes with `list_files`, `grep_code` and `inspect_code`. It is skipped with a
+   reason when no provider is available. In `--mode deterministic` this stage is skipped.
+3. **Scanners**: deterministic scans and Hunt fallback use the configured scanner
+   profile. `fast` selects native-hunt, Semgrep and Gitleaks. `full` adds Trivy and
+   Dependency-Check. Hunt can invoke a targeted subset during its model stage.
+   The web scan form shows the backend presets and supports explicit tool selection.
+4. **Normalization and dedup**, then **Laya routing**. Laya is advisory and only sees scanner
+   findings at this point. `ScanConfig` enables it by default, but the shipped
+   `config/laya.json` is disabled.
+5. **Only when the hunt returned candidates**: Laya checks the candidates, code compares them
+   with scanner findings (file, line within 3, CWE), and model-only candidates whose excerpt
+   can be re-read become findings. Provenance is `model`, `scanner` or `both`. Hunt detail is
+   written to `hunt.json`.
+6. **Targeted AI review** of at most `max_ai_findings` (default 10). With candidates, it covers
+   only agreed and promoted findings, so scanner-only findings are not reviewed. Without
+   candidates, it selects from all findings, deep-analysis routes first.
+7. **Independent validation** of the review's assessments. It is skipped when none exist.
+8. **Final AI narrative**. The gate is still pending when this text is written.
+9. **Policy gate** (`fail_on`, default `high`), then **report exports** and
+   **optional notifications**.
 
-Then, for both lanes: Laya routing → targeted AI review with CVSS v4.0 →
-independent validation (conservative: only decisive evidence flips a status)
-→ final AI-written report (TXT/MD/DOCX) + machine exports
-(JSON/SARIF/HTML/Markdown/CSV).
-
-The policy gate fails when high-severity findings remain (`fail_on`,
-default `high`). Exit code 1 from `scan-run` means "vulnerabilities found",
-not "scan broken" — `errors: []` plus gate `failed` is the healthy
-vulnerable-repo signal.
+Exit code 1 from `scan-run` means vulnerabilities were found: `errors: []` with gate `failed`.
+Exit code 2 means the scan itself did not complete cleanly, for example incomplete scanner
+coverage or a failed export.
 
 ### Finding lifecycle and rail colors
 
-`unprocessed` → (`unresolved` | `confirmed` | `rejected`). On the Live rail:
+`unprocessed` → (`unresolved` | `confirmed` | `rejected`). The contract also defines
+`triaged`, `assessed` and `pending_validation`; the pipeline does not assign them. On the Live rail:
 **green** = completed/verified, **yellow** = partial/unresolved (needs a
 human), **red** = failed, gray = pending. The scanner lane aggregates all
 scanners; per-tool detail lives in the feed and log dock.
@@ -374,8 +480,9 @@ From any finding (drawer button) or the whole run (**Fix all**):
 2. You review the diff in the proposals panel.
 3. **Apply** patches a **copy** under `artifacts/reports/fix-<run>/`
    (your checkout is never modified).
-4. The app rescans the patched copy with the finding's rule:
-   `verified` (rule silent) or `failed` with the reason.
+4. The app rescans the patched copy with the finding's bundled Semgrep rule:
+   `verified` (rule silent) or `failed` with the reason. This needs Semgrep, and a rule
+   that is not in the bundled set reports `failed`.
 5. Statuses: `proposed` → `applied` → `verified` (yellow → green),
    `failed` is red with the error shown. Re-requesting skips already-proposed
    rows and retries failed ones.
@@ -385,16 +492,49 @@ API: `POST /api/scans/{id}/fix` (`finding_ids` or `null` = all),
 `GET /api/scans/{id}/fixes/{pid}/download` (raw `.diff` to take the patch
 anywhere, e.g. targets without git).
 
-### Verification Philosophy
+### Validation
 
-AI is a **supporting tool**, not the final authority. Every AI-generated assessment is subject to mechanical verification:
+The model only proposes; `IndependentValidator` owns AI-driven finding-status
+decisions, and human review remains available. Model confidence and raw scanner
+observations do not count as independent proof. Terminal decisions require
+scoped supporting/counterevidence from trusted independent checks. Conflicting
+evidence stays unresolved. Blocked, failed, incomplete and fixed-variant checks
+cannot confirm the original finding. Decisions retain policy version, used IDs,
+ignored records and verification outcomes.
 
-- **Sanitization claims** are checked against actual encoding/context
-- **Authorization assumptions** are verified against the declared policy
-- **CVSS vector components** are validated against source evidence
-- **Scope and impact estimates** are cross-referenced with application architecture
+The previous counterevidence/counting defect is corrected. Its historical
+records remain unchanged; earlier `confirmed` labels are not recertified by
+this fix. Current scanner/model review does not run a general semantic source
+verifier, so those proposals normally remain unresolved for human review.
+FR-51/52/54 source checks and semantic verification of CVSS assumptions remain
+implementation gaps.
 
-Failed verifications are flagged and reported — findings with unverifiable AI conclusions remain in their scanner-original state.
+The CVSS scorer now uses FIRST v4.0 MacroVectors and interpolation, strict metric
+order/values and all eleven Base metrics. Valid vectors are scored in both
+bounded-agent and single-shot review. Model numeric scores are ignored; missing
+or invalid vectors stay unscored. Base and contextual scores are recorded
+separately, with `metric_assumptions_verified=False`. See the
+[validator and CVSS guide](docs/VALIDATOR-CVSS.md) and its verification record.
+
+## Compare AI scan scenarios
+
+Use Reports → Compare to review the benchmark alongside the finding comparison.
+Use the same source revision, scanner set, and coverage settings for A0 through
+A3. A0 runs scanners only. A1 enables review and reporting with up to ten review
+findings. A2 lowers that limit to five. A3 uses the same review limit and adds
+Laya prioritization. The benchmark displays Hunt separately.
+
+The New Scan form and `scan-run --max-model-requests` accept an optional cap on
+HTTP attempts across a run, including retries and AI reporting. With a cap of
+zero, the scan preserves scanner evidence and uses the deterministic report
+fallback. The benchmark displays missing token and price data as unavailable.
+
+AI reporting sends aggregate counts and up to 12 prioritized finding summaries
+in a prompt capped at 6,000 characters. Scan exports retain the full findings.
+
+The live dashboard describes each scan's profile and enabled AI stages, and
+shows its findings count, policy gate, and Laya result. Laya starts automatically
+for enabled scans with findings and reports which device handled routing.
 
 ## Training Laya (teach it to route)
 
@@ -404,10 +544,11 @@ loop in `src/vulnscan/training/` (`dataset.py` leakage-resistant export,
 `finetune.py` full fine-tune with gradient checkpointing + fp16,
 `evaluate.py` frozen-checkpoint scoring with calibration).
 
-Why train: the frozen checkpoint scored **31% route agreement** on real
-findings (over-cautious, mean confidence 0.43, 8× `fast_verification` dumped
-to `low_priority`). After teaching on 94 hand-checked labels it scores
-**93.75%** (ECE 0.06, confidence ~1.0).
+Why train: a local training run reported 31% route agreement for the frozen checkpoint and
+93.75% after teaching on 94 labels (holdout 16). That run's scores are not retained as an
+artifact in this repository, so treat them as unverified. The retained evaluation in
+`evidence/t09/` measures the frozen checkpoint at 55.17% route accuracy on 29 agent-labelled
+findings, with 9 dangerous downgrades.
 
 End to end on the RTX 3050 4GB machine:
 
@@ -461,11 +602,10 @@ export LAYA_MODEL_DIR='D:/dev/laya-train/out'
 # Proven live: routing records model_id D:/dev/laya-train/out + sha256 identity.
 
 # 8) GPU (optional, same host): the trained 842MB checkpoint fits a 4GB laptop
-# GPU (0.9s/predict proven live; the 3.7GB base did not). Main venv is
-# CPU torch, so point the worker at the CUDA venv + request cuda; any
-# failure (OOM included) falls back to CPU and never kills a scan.
+# GPU (0.9s/predict was measured on the earlier reference machine).
+# Auto probes CUDA, Vulkan and CPU through the worker's PyTorch installation.
 export LAYA_WORKER_PYTHON='D:/dev/laya-train/.venv/Scripts/python.exe'
-export LAYA_DEVICE='cuda'
+export LAYA_DEVICE='auto'
 ```
 
 Notes: training data, datasets, and weights live **outside the repo**
@@ -479,21 +619,34 @@ score as encouraging rather than final — add hard labels
 ## Development
 
 ```bash
-PYTHONPATH=src .venv/Scripts/python.exe -m pytest -q -p no:randomly \
-  --ignore=tests/e2e --timeout=90 --timeout-method=thread   # full suite (~6 min, 790 passed)
-.venv/Scripts/python.exe -m ruff check src tests
-.venv/Scripts/python.exe -m ruff format --check src tests
-.venv/Scripts/python.exe -m mypy --platform win32 src/vulnscan
-cd web-ui && npx tsc -p tsconfig.json && npx vitest run && npm run build
+.venv/Scripts/python.exe -m ruff check src tests ci
+.venv/Scripts/python.exe -m ruff format --check src tests ci
+.venv/Scripts/python.exe -m mypy src/vulnscan
+.venv/Scripts/python.exe -m pytest -q
+go vet ./internal/... ./cmd/...
+go test ./internal/... ./cmd/...
+cd web-ui && npm run lint && npm test && npm run build
 ```
+
+The last recorded full run is not clean (`evidence/notifications-2026-11-04/`, Windows):
+
+| Check | Result |
+|-------|--------|
+| pytest | 760 passed, 15 failed, 1 skipped, 191 errors. All 191 errors are Semgrep rule tests; the 15 failures match the list from before that change. |
+| ruff check | 2 errors |
+| ruff format | 13 files would be reformatted |
+| mypy | 4 errors in 3 files |
+| web-ui | 77 tests passed; lint and build passed |
+| Go application packages | vet and test passed |
+| `go test ./...` | Fails only because of the local `artifacts/tui-verification` probe |
+| Native builds | Five cross-compiled binaries and the local Windows executable built; cross-compilation is not a run on those platforms |
 
 ```bash
 # Run a specific test module
 PYTHONPATH=src .venv/Scripts/python.exe -m pytest tests/scanners/ -q -p no:randomly
 ```
 
-Conventions: TDD per task, frequent commits (`git -c core.hooksPath=/dev/null`
-when hooks misbehave), plan/design docs stay local under `.hermes/`, never
+Conventions are in `AGENTS.md`: regression test first, no hook bypass, never
 commit weights, datasets, keys, `.providers/`, or `artifacts/`. Findings and
 labels created by agents record `labelled_by`; agents never self-assign
 `expected_route` and grading. DB migrations are additive with
@@ -514,16 +667,29 @@ labels created by agents record `labelled_by`; agents never self-assign
 5. Run `semgrep --validate`, the new test, and the full `tests/scanners/`
    suite (guards against cross-language false positives).
 
-## Limitations (honest)
+## Limitations
 
-- Local-only, single user; no hosted mode, no accounts. In-app notification
-  feed + optional webhook cover alerts (nothing leaves the machine unless you
-  configure a webhook URL).
+- Current scanner/model review does not independently re-derive sanitizer,
+  authorization or CVSS metric assumptions from source. Proposals stay unresolved
+  without trusted independent checks; historical validation labels are not
+  automatically rewritten. See [Validation](#validation).
+- AI review and hunt have no measured accuracy yet.
+- Native-hunt analyzes one file at a time and scores below Semgrep and CodeQL on OWASP
+  Benchmark Java. Its rule confidence is not reliable: on Java, 0.9 rules have 56.02% precision
+  and 0.3 rules have 84.10%.
+- Hunt and review prompts still describe the target as Java Servlet/JSP.
+- No prompt-injection test exists, and prompts do not mark source as untrusted data.
+- Local-only, single user; no hosted mode, no accounts. Optional Telegram Bot
+  API and Discord incoming-webhook notifications send selected summary events.
+  Configure event choices and credentials explicitly; see
+  [notification setup](docs/NOTIFICATIONS.md). New installations disable both
+  destinations. The legacy `WEBHOOK_URL` feed-triggered delivery has been removed.
+  Generic signed webhook delivery is available through the shared notification
+  service, CLI and web settings; terminal and native controls remain incomplete.
 - Static analysis only — no DAST, no runtime exploitation. Opt-in targeted
   HTTP probes (XSS canary, SQL-error signatures, allowlisted host only) can
   corroborate a finding as extra evidence.
-- Laya is advisory; the validator is conservative, so ambiguous findings stay
-  `unresolved` rather than guessed.
+- Laya is advisory and never sets a finding status.
 - Free-tier providers rate-limit (stages slow down with backoff) and some
   reasoning-only models return empty content the pipeline must work around.
 - Training on a 4GB laptop GPU fits only tiny datasets with microbatch 1;
@@ -533,9 +699,10 @@ labels created by agents record `labelled_by`; agents never self-assign
 
 ## Budget and Timeline
 
-- **Total budget**: USD 50 for AI usage
+- **Total budget**: USD 50 for AI usage, tracked outside the application
+  (providers are bring-your-own-key; reports show token counts, not cost)
 - **Timeline**: 17 weeks (2 students)
-- **Target**: JVA-bookstore (97 Java files, 38 JSP files)
+- **Target**: JVA-bookstore (101 Java files, 38 JSP files)
 
 ## Team
 
@@ -546,7 +713,7 @@ labels created by agents record `labelled_by`; agents never self-assign
 ## License
 
 This project is licensed under the MIT License. See [LICENSE](LICENSE) for details.
-# v0.2.0 terminal and CI platform
+## Terminal and CI
 
 ```sh
 uv sync --frozen --extra dev
@@ -559,14 +726,18 @@ uv run devsecops-agent scan-run --checkout /path/to/clean/repo --profile fast --
 The TUI offers saved history, configuration review, live progress, searchable
 findings/evidence, cancellation, retries and JSON/SARIF/HTML/Markdown exports.
 Use Ctrl+N for setup, Ctrl+R for history refresh, Ctrl+X to cancel and Ctrl+Q to
-quit. A running scan must finish cancellation before quitting. Tab and arrow keys
-navigate controls. UTC timestamps display in Asia/Saigon by default.
+quit. A running scan must finish cancellation before quitting. In the native
+TUI, Up/Down moves between controls; Left/Right switches views or cycles choices.
+While editing text, Left/Right moves the cursor. Enter activates or edits, and
+Esc returns. Tab remains optional. UTC timestamps display in Asia/Saigon by default.
 
 Scanners must be installed separately. Fast scans require Semgrep and Gitleaks;
 missing tools produce an actionable failure and partial reports. Local dirty
 checkouts require `--allow-dirty` and retain a content-hash manifest. CI rejects
 dirty checkouts. AI stages (Laya routing, review, validation, AI report) run
-when a provider profile + key is configured; hunt mode requires one.
+when Hunt or the corresponding AI option is selected and a provider profile/key
+is available. Python configuration defaults to Hunt; native configuration
+defaults to deterministic scanning with AI review/report disabled.
 The existing `serve` command keeps the local web interface available.
 
 See [consumer workflows, required checks and GitHub releases](docs/CI-INTEGRATION.md)

@@ -1,7 +1,7 @@
 # Test Plan — DevSecOps-Agent
 
-**Version:** 1.0
-**Status:** Draft (T00)
+**Version:** 1.1
+**Status:** Active acceptance plan; execution results are recorded separately
 **Related:** [SRS.md](SRS.md), [IMPLEMENTATION-PLAN.md](IMPLEMENTATION-PLAN.md)
 
 ---
@@ -17,6 +17,63 @@ Test everything against real artifacts; never claim a pass without an executed c
 | Dashboard workflow | **Playwright** | Browser-driven scan submission → report export |
 
 ## 2. Test categories
+
+### Independent validator and CVSS correction (FR-50/53/56)
+
+`tests/validation/test_validator_regressions.py` covers model/scanner-only
+proposals, independent counterevidence, conflicts, duplicate/foreign identities,
+blocked/failed/incomplete procedures, fixed variants, model-claimed independent
+metadata and invalid confirmation thresholds. Positive controls use explicitly
+scoped synthetic independent checks. The verification helper now respects its
+requested outcome instead of hardcoding `demonstrated`.
+
+`test_cvss_conformance.py` compares exact Base/contextual scores to pinned FIRST
+JavaScript outputs, rejects invalid v4 metric values/order/duplicates, accepts
+active interaction and Supplemental Safety, and checks incomplete vectors and
+computed assessment fields. Old tests using v3-style Scope or missing mandatory
+subsequent impacts were corrected rather than treated as v4 reference vectors.
+
+`tests/ai/test_validation_cvss_pipeline.py` covers both real review parsers,
+assumption/error retention, JSON braces in rationale, persisted decisions and
+avoiding redundant single-shot calls after an already parsed verdict.
+`tests/platform/test_native_cvss.py` exercises EXE -> JSONL -> provider parser ->
+computed score -> SQLite/finding/report records with synthetic HTTP only.
+Scoring parity does not establish that metric assumptions fit source evidence.
+Conformance and executed-check records are under
+`evidence/validator-cvss-2026-11-04/`.
+
+### OWASP Top 10 report cross-reference (FR-61/68, T-REP-02)
+
+`tests/reporting/test_owasp.py` verifies published 2025 CWE membership, including
+SSRF in A01 and injection in A05, actual status partitions, primary/secondary
+labels, observation deduplication, explicit unmapped CWEs, empty categories,
+escaped finding references and consistent human/JSON/SARIF output. It does not
+infer parent-CWE mappings or treat a zero count as a passed security check.
+
+`test_owasp_narrative.py` covers deterministic/model narratives, empty/error
+fallbacks, replacing a model-authored OWASP section, preserving finding titles,
+and closing an incomplete model code fence before appending the section.
+`test_owasp_integration.py` exercises ScanService exports and the real native
+EXE/JSONL/report-generator path with synthetic scanner findings. Tests use no
+live providers, notification destinations or runtime mapping downloads. The
+official mapping snapshot is retained separately under
+`evidence/owasp-report-2026-11-04/official-cwe-mapping.json`.
+
+### Outbound notifications (FR-75)
+
+`tests/notifications/` covers disabled defaults, event rules, redacted summary
+payloads, Telegram/Discord acknowledgements, missing credentials, URL validation,
+manual selection, duplicate and concurrent sends, delivery failure isolation,
+CLI prompts, CSRF-protected HTTP settings, JSONL dispatch, Textual selection and
+real native completion with synthetic HTTP. Native arrow navigation and bounded
+layouts are in `internal/tui/notifications_test.go`. Dashboard preference tests
+are in `web-ui/src/components/__tests__/outbound.test.tsx`.
+
+Tests isolate operator preferences and forbid live notification HTTP. The native
+fixture explicitly replaces child-process preferences, because pytest patches
+do not cross the process boundary. Test acknowledgements prove wiring, not live
+destination permissions or availability. No live Telegram/Discord send is needed
+for regression verification. Cross-builds do not prove Linux/macOS runtime behavior.
 
 ### 2.1 Unit tests
 
@@ -132,6 +189,14 @@ Measured per CWE and aggregate:
 - Dependency findings and natural findings — separate tracks.
 - CWE-862 and CWE-639 — reported separately and combined.
 
+The AI efficiency pilot uses a shared clean source revision and scanner set.
+Compare scanner-only, review capped at ten findings, review capped at five,
+and review capped at five with Laya priority. Record the configured request
+limit, actual HTTP attempts including retries, stage outcomes, elapsed time,
+reported tokens, and returned validation decisions. Keep incomplete usage and
+missing prices explicit. Compare one run per scenario as a pilot. Repeat runs
+under the same conditions before drawing stable performance conclusions.
+
 **Interpretation rules:**
 
 - The 24 planned held-out vulnerable cases imply ~4.17 percentage points per miss; the 5-point criterion is descriptive, not a statistical guarantee.
@@ -178,3 +243,28 @@ weights are required by ordinary tests. JUnit and module coverage are uploaded
 with `always()`; integrations retain sanitized reports. Real scanner integration
 is a separate required check, not simulated by adapter fixtures. Repository branch
 protection must select required jobs in GitHub settings.
+
+## Native AI acceptance (2026-11-04)
+
+| Requirements | Checks |
+| --- | --- |
+| FR-48, IR-11/13 | EXE Hunt and explicit review/report settings reach Python; chosen provider/model and tool-call IDs survive the bridge. |
+| FR-48/50/71 | Returned explanations appear in Activity and the matching finding card; model proposals remain separate from validation status. |
+| FR-49, E1/E2 repository rules | Reported token counts are retained; missing usage and pricing stay unavailable. Failed requests do not appear completed. |
+| FR-70, DR-09 | AI retry preserves settings and creates a new attempt; history retrieves retained usage and the correct assessment. |
+| QR-21 | Model controls and hidden key entry remain usable at the required small terminal sizes; navigation remains asynchronous. |
+| IR-11, credential boundaries | Model metadata returns aliases and key status only; saved-key refresh preserves process-injected values. |
+
+Tests are in `tests/platform/test_native_ai.py`,
+`tests/platform/test_rpc_models.py`, `tests/ai/test_native_observability.py`,
+`tests/infra/test_envfile.py`, `internal/service/ai_test.go` and
+`internal/tui/ai_test.go`. The fixture `tests/platform/ai_rpc_fixture.py` replaces
+HTTP transport and uses test-owned credential paths; it does not call a live
+provider or download Laya weights. Its scanner observations are synthetic.
+
+The EXE integration tests cover successful Hunt/review/report execution, tool
+round trips, retry, unavailable providers, HTTP failure and deterministic defaults
+with a keyed profile present. CI's native job includes this test file. These
+tests do not replace real-scanner coverage checks or independent model accuracy
+evaluation. The actual commands, passes, failures and skipped work are documented
+in [NATIVE-AI-VERIFICATION-2026-11-04.md](NATIVE-AI-VERIFICATION-2026-11-04.md).

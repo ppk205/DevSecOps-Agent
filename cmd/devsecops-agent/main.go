@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -25,16 +26,58 @@ import (
 var version = "0.2.0"
 
 func pythonExecutable() string {
+	executable, _ := os.Executable()
+	if resolved, err := filepath.EvalSymlinks(executable); err == nil {
+		executable = resolved
+	}
+	cwd, _ := os.Getwd()
+	return pythonExecutableAt(executable, cwd, runtime.GOOS)
+}
+
+// Anchor discovery on the application before considering the caller's directory.
+// Resolve links to the native binary, but retain Python's venv symlink itself.
+func pythonExecutableAt(executable, cwd, platform string) string {
 	if value := os.Getenv("DEVSECOPS_PYTHON"); value != "" {
 		return value
 	}
-	for _, path := range []string{filepath.Join(".venv", "Scripts", "python.exe"), filepath.Join(".venv", "bin", "python")} {
+	python := filepath.Join("bin", "python")
+	venvs := []string{".venv", ".venv-linux", "venv"}
+	names := []string{"python3", "python"}
+	if platform == "windows" {
+		python = filepath.Join("Scripts", "python.exe")
+		venvs = []string{".venv", "venv"}
+		names = []string{"python", "python3"}
+	}
+	roots := []string{}
+	if executable != "" {
+		directory := filepath.Dir(executable)
+		roots = append(roots, directory, filepath.Dir(directory))
+	}
+	if cwd != "" {
+		roots = append(roots, cwd)
+	}
+	for _, root := range roots {
+		for _, venv := range venvs {
+			path := filepath.Join(root, venv, python)
+			if info, err := os.Stat(path); err == nil && !info.IsDir() {
+				absolute, _ := filepath.Abs(path)
+				return absolute
+			}
+		}
+	}
+	if venv := os.Getenv("VIRTUAL_ENV"); venv != "" {
+		path := filepath.Join(venv, python)
 		if info, err := os.Stat(path); err == nil && !info.IsDir() {
 			absolute, _ := filepath.Abs(path)
 			return absolute
 		}
 	}
-	return "python"
+	for _, name := range names {
+		if path, err := exec.LookPath(name); err == nil {
+			return path
+		}
+	}
+	return names[0]
 }
 func main() { os.Exit(run(os.Args[1:])) }
 func run(args []string) int {
@@ -66,7 +109,8 @@ func run(args []string) int {
 	}
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	db := flags.String("db-path", "vulnscan.db", "SQLite database")
-	checkout := flags.String("checkout", ".", "Local Git checkout")
+	checkout := flags.String("checkout", ".", "Local source folder, repository URL or owner/repo")
+	workdir := flags.String("workdir", "harness", "Repository clone cache directory")
 	profile := flags.String("profile", "", "fast or full")
 	configPath := flags.String("config", "", "Versioned configuration JSON")
 	threshold := flags.String("fail-on", "", "Severity threshold")
@@ -80,10 +124,17 @@ func run(args []string) int {
 	dirty := flags.Bool("allow-dirty", false, "Consent to local dirty content")
 	laya := flags.Bool("laya", false, "Enable advisory Laya routing")
 	layaConfig := flags.String("laya-config", "", "Laya configuration")
+	scanMode := flags.String("mode", "", "deterministic or hunt")
+	provider := flags.String("provider", "", "AI provider profile")
+	providerModel := flags.String("model", "", "AI model override")
+	aiReview := flags.Bool("ai-review", false, "Enable AI finding review")
+	aiReport := flags.Bool("ai-report", false, "Enable an AI-written report")
+	maxAI := flags.Int("max-ai-findings", 0, "Maximum findings sent for AI review")
+	maxModelRequests := flags.Int("max-model-requests", 0, "Maximum model POST attempts per scan (unset means unlimited)")
 	format := flags.String("fmt", "json", "Report format")
 	host := flags.String("host", "127.0.0.1", "Local dashboard host")
 	port := flags.Int("port", 8000, "Dashboard port")
-	// Permit legacy positional run IDs before flags.
+	// Cho phép các run ID theo vị trí kiểu cũ trước các cờ.
 	position := ""
 	rest := args[1:]
 	if len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
@@ -103,7 +154,7 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, "The dashboard must bind to localhost")
 		return 2
 	}
-	client, err := bridge.Start(pythonExecutable(), *db)
+	client, err := bridge.StartWithEnvironment(pythonExecutable(), *db, pythonEnvironment())
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
@@ -206,6 +257,20 @@ func run(args []string) int {
 				values["laya"] = *laya
 			case "laya-config":
 				values["laya_config_path"] = *layaConfig
+			case "mode":
+				values["mode"] = *scanMode
+			case "provider":
+				values["provider_profile"] = *provider
+			case "model":
+				values["provider_model"] = *providerModel
+			case "ai-review":
+				values["ai_review"] = *aiReview
+			case "ai-report":
+				values["ai_report"] = *aiReport
+			case "max-ai-findings":
+				values["max_ai_findings"] = *maxAI
+			case "max-model-requests":
+				values["max_model_requests"] = *maxModelRequests
 			}
 		})
 		cfg, e := service.Resolve(*profile, *configPath, values)
@@ -216,7 +281,7 @@ func run(args []string) int {
 			data, _ := json.MarshalIndent(cfg, "", "  ")
 			fmt.Println(string(data))
 		}
-		params := map[string]any{"checkout": *checkout, "configuration": cfg, "repo": *repo, "commit": *commit}
+		params := map[string]any{"checkout": *checkout, "workdir": *workdir, "configuration": cfg, "repo": *repo, "commit": *commit}
 		if *publicID != "" {
 			params["public_id"] = *publicID
 		}
@@ -270,23 +335,26 @@ func output(value any, err error) int {
 	return 0
 }
 
-// pythonEnvironment builds the child env for the Python side. A PYTHONPATH
-// inherited from the caller can point at some other environment's
-// site-packages and shadow this install's compiled wheels (a pydantic_core
-// built for a different interpreter ABI loads and then fails at import), so
-// the key is filtered and re-added pointing at the repo's own src when one
-// exists next to the selected interpreter's venv; otherwise the user's
-// PYTHONPATH is preserved.
+// pythonEnvironment xây dựng env con cho phía Python. Một PYTHONPATH
+// kế thừa từ bên gọi có thể trỏ tới site-packages của môi trường khác
+// và che khuất các compiled wheel của bản cài đặt này (một pydantic_core
+// được build cho ABI trình thông dịch khác khi nạp sẽ bị lỗi ở import), vì vậy
+// key này được lọc và thêm lại trỏ tới src của chính repo khi có thư mục tồn tại
+// cạnh venv của trình thông dịch đã chọn; nếu không thì PYTHONPATH
+// của người dùng được giữ nguyên.
 func pythonEnvironment() []string {
 	env := make([]string, 0, len(os.Environ())+2)
 	var userPythonPath string
 	for _, entry := range os.Environ() {
 		key, value, _ := strings.Cut(entry, "=")
+		if runtime.GOOS == "windows" {
+			key = strings.ToUpper(key)
+		}
 		switch key {
 		case "PYTHONPATH":
 			userPythonPath = value
 		case "DEVSECOPS_PYTHON_ONLY":
-			// re-added below
+			// được thêm lại bên dưới
 		default:
 			env = append(env, entry)
 		}
@@ -300,17 +368,17 @@ func pythonEnvironment() []string {
 	return env
 }
 
-// pythonSrcDir locates <repo>/src relative to the selected interpreter's venv
-// (<venv>/Scripts/python.exe on Windows, <venv>/bin/python elsewhere) so the
-// launcher works from any working directory.
+// pythonSrcDir định vị <repo>/src tương đối với venv của trình thông dịch đã chọn
+// (<venv>/Scripts/python.exe trên Windows, <venv>/bin/python ở nơi khác) để
+// launcher hoạt động từ bất kỳ thư mục làm việc nào.
 func pythonSrcDir() string {
 	exe := pythonExecutable()
 	if exe == "" || exe == "python" || exe == "python3" {
-		return "" // PATH fallback; no venv to anchor on
+		return "" // Dự phòng PATH; không có venv để neo vào
 	}
 	venv := filepath.Dir(filepath.Dir(exe))
 	base := filepath.Base(venv)
-	if base != ".venv" && base != "venv" {
+	if base != ".venv" && base != ".venv-linux" && base != "venv" {
 		return "" // not inside a venv; keep the user's PYTHONPATH
 	}
 	src := filepath.Join(filepath.Dir(venv), "src")

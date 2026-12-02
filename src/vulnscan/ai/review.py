@@ -1,6 +1,6 @@
-"""AI review wiring: model verdicts on findings, owned by IndependentValidator.
+"""Kết nối AI review: các phán quyết của mô hình đối với finding, do IndependentValidator sở hữu.
 
-Pipeline position (authoritative order):
+Vị trí trong pipeline (thứ tự có thẩm quyền):
 
 ```text
 Deterministic evidence
@@ -14,14 +14,14 @@ Independent validation    (IndependentValidator owns every status change)
 Human decision support    (report + dashboard)
 ```
 
-Guarantees:
-* No provider configured (or provider/budget failure) → stages report
-  ``skipped``/``partial`` and every finding keeps its scanner status.
-  The deterministic baseline is never degraded by AI.
-* The model only *proposes* (Assessment). Only IndependentValidator moves
-  a finding to confirmed/rejected/unresolved — via ValidationDecision.
-* Tool handlers are read-only and jailed to the immutable scan snapshot:
-  no shell, no network, no writes, no credentials in context.
+Bảo đảm:
+* Không có provider được cấu hình (hoặc sự cố provider/ngân sách) → các giai đoạn báo cáo
+  ``skipped``/``partial`` và mọi finding giữ nguyên trạng thái scanner của nó.
+  Đường cơ sở xác định không bao giờ bị AI làm suy giảm.
+* Mô hình chỉ *đề xuất* (Assessment). Chỉ IndependentValidator mới chuyển
+  một finding sang confirmed/rejected/unresolved — thông qua ValidationDecision.
+* Các trình xử lý công cụ là chỉ đọc và bị cô lập trong snapshot quét bất biến:
+  không shell, không mạng, không ghi, không có thông tin xác thực trong context.
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from vulnscan.agent.loop import AgentLoop, parse_verdict_text
+from vulnscan.agent.loop import AgentLoop, parse_cvss_and_assumptions, parse_verdict_text
 from vulnscan.agent.tools import TOOL_SCHEMAS  # noqa: F401  (re-exported for tests)
 from vulnscan.ai.excerpts import code_excerpt_for_finding as _code_excerpt
 from vulnscan.assessment.validator import IndependentValidator
@@ -54,8 +54,8 @@ from vulnscan.providers.profile_store import load_profile
 
 logger = logging.getLogger(__name__)
 
-# Routes that earn a (bounded, read-only) model investigation. Findings on
-# any other route keep their deterministic status untouched.
+# Các tuyến đủ điều kiện để được điều tra bằng mô hình (có giới hạn, chỉ đọc). Các finding trên
+# bất kỳ tuyến nào khác đều giữ nguyên trạng thái xác định của chúng.
 DEEP_ANALYSIS_ROUTES = frozenset(
     {
         "cross_file_analysis",
@@ -66,7 +66,7 @@ DEEP_ANALYSIS_ROUTES = frozenset(
 
 
 def _resolve_inside(root: Path, rel: str) -> Path | None:
-    """Resolve *rel* inside *root*; None when it escapes the snapshot."""
+    """Phân giải *rel* bên trong *root*; None khi nó thoát ra ngoài snapshot."""
     try:
         target = (root / rel).resolve()
     except (OSError, ValueError):
@@ -82,8 +82,10 @@ def build_tool_handlers(
     snapshot_root: str | Path,
     findings: Sequence[Finding],
     coverage_summary: dict[str, Any] | None = None,
+    *,
+    scanner_service: Any | None = None,
 ) -> dict[str, Any]:
-    """Local, read-only handlers for the agent's registered tools."""
+    """Các hàm xử lý cục bộ, chỉ đọc cho những công cụ đã đăng ký của agent."""
     root = Path(snapshot_root)
     by_id = {f.finding_id: f for f in findings}
     coverage: dict[str, Any] = dict(coverage_summary or {})
@@ -163,7 +165,22 @@ def build_tool_handlers(
             except (OSError, ValueError) as exc:
                 return {"error": f"cannot list {rel[:200]}: {exc}"}
             if len(paths) > 2000:
-                return {"error": f"too many files match ({len(paths)} > 2000); narrow the glob"}
+                # A bare error left models retrying blind; give a bounded page plus
+                # per-directory counts so the next call can narrow the dir or glob.
+                dirs: dict[str, int] = {}
+                for p in paths:
+                    top = p.split("/", 1)[0] if "/" in p else "."
+                    dirs[top] = dirs.get(top, 0) + 1
+                top_dirs = dict(sorted(dirs.items(), key=lambda kv: -kv[1])[:50])
+                return {
+                    "dir": rel[:200],
+                    "glob": glob[:200],
+                    "files": paths[:200],
+                    "truncated": True,
+                    "total": len(paths),
+                    "dirs": top_dirs,
+                    "note": "first 200 files shown; narrow dir or glob for more",
+                }
             return {"dir": rel[:200], "glob": glob[:200], "files": paths}
         except Exception as exc:  # noqa: BLE001 - tool boundary never raises
             return {"error": str(exc)[:500]}
@@ -187,13 +204,13 @@ def build_tool_handlers(
                 candidates = [p for p in root.rglob(glob) if p.is_file()]
             except (OSError, ValueError) as exc:
                 return {"error": f"cannot scan snapshot: {exc}"}
-            if len(candidates) > 2000:
-                return {
-                    "error": f"too many files match ({len(candidates)} > 2000); narrow the glob"
-                }
+            total_files = len(candidates)
+            # ponytail: over 2000 files only the first 2000 (sorted) are read; the
+            # result says so and the caller can narrow the glob for the rest.
+            candidates = sorted(candidates)[:2000]
             resolved = root.resolve()
             hits: list[dict[str, Any]] = []
-            for path in sorted(candidates):
+            for path in candidates:
                 try:
                     text = path.read_text(encoding="utf-8", errors="replace")
                 except OSError:
@@ -211,14 +228,21 @@ def build_tool_handlers(
                             break
                 if len(hits) >= max_hits:
                     break
-            return {
+            out: dict[str, Any] = {
                 "pattern": pattern[:500],
                 "hits": hits,
-                "truncated": len(hits) >= max_hits,
+                "truncated": len(hits) >= max_hits or total_files > 2000,
             }
+            if total_files > 2000:
+                out["total_files"] = total_files
+                out["note"] = "only the first 2000 matching files were searched; narrow the glob"
+            return out
         except Exception as exc:  # noqa: BLE001 - tool boundary never raises
             return {"error": str(exc)[:500]}
 
+    from vulnscan.agent.scanner_handlers import build_scanner_tool_handlers
+
+    scanner_handlers = build_scanner_tool_handlers(root, findings, service=scanner_service)
     return {
         "inspect_code": inspect_code,
         "get_evidence": get_evidence,
@@ -227,6 +251,7 @@ def build_tool_handlers(
         "propose_verification": propose_verification,
         "list_files": list_files,
         "grep_code": grep_code,
+        **scanner_handlers,
     }
 
 
@@ -237,12 +262,15 @@ def build_review_agent(
     budget: BudgetManager | None = None,
     max_followups: int = 5,
 ) -> tuple[AgentLoop, ProviderClient, ProviderProfile, BudgetManager]:
-    """Build a bounded AgentLoop from a stored provider profile (BYOK).
+    """Xây dựng một AgentLoop có giới hạn từ một hồ sơ provider đã lưu (BYOK).
 
-    The API key is read from the environment variable named by the profile
-    at call time; it is never stored, logged, or embedded in any artifact.
+    API key được đọc từ biến môi trường do hồ sơ chỉ định tại thời điểm gọi;
+    nó không bao giờ được lưu trữ, ghi log, hoặc nhúng vào bất kỳ artifact nào.
     """
     profile = load_profile(profile_id)
+    selected_model = model or profile.default_model or next(iter(profile.models), None)
+    if not selected_model:
+        raise ProviderError("The selected provider profile has no configured model")
     own_budget = budget or BudgetManager()
     client = ProviderClient(profile, own_budget)
     loop = AgentLoop(
@@ -250,7 +278,7 @@ def build_review_agent(
         tool_handlers,
         max_followups=max_followups,
         provider_id=profile.id,
-        model_id=model or profile.default_model or "unknown",
+        model_id=selected_model,
         model_version="v1",
     )
     return loop, client, profile, own_budget
@@ -263,9 +291,9 @@ def single_shot_verdict(
     profile: ProviderProfile,
     model: str | None,
 ) -> Assessment | None:
-    """One bounded call with embedded evidence — for models without tool use.
+    """Một lệnh gọi có giới hạn với bằng chứng nhúng sẵn — dành cho các mô hình không dùng công cụ.
 
-    Returns None when the reply carries no usable verdict.
+    Trả về None khi phản hồi không mang lại phán quyết khả dụng.
     """
     from vulnscan.providers.client import ChatMessage
 
@@ -286,7 +314,10 @@ def single_shot_verdict(
         "Scanner observations:\n" + "\n".join(obs_lines) + "\n\n"
         "Source excerpt:\n" + _code_excerpt(snapshot_root, finding) + "\n\n"
         'JSON schema: {"proposed_status": "confirmed|rejected|unresolved", '
-        '"confidence": 0.0-1.0, "rationale": "one or two sentences"}'
+        '"confidence": 0.0-1.0, "rationale": "one or two sentences", '
+        '"assumptions": [], "cvss_vector": null}. If evidence supports a complete CVSS v4.0 '
+        "vector, include AV/AC/AT/PR/UI/VC/VI/VA/SC/SI/SA in specification order. "
+        "Do not invent unknown metrics or numeric scores."
     )
     try:
         resp = client.chat(
@@ -299,6 +330,7 @@ def single_shot_verdict(
     status, confidence, rationale, explicit = parse_verdict_text(resp.content)
     if not explicit:
         return None
+    cvss, assumptions, cvss_errors = parse_cvss_and_assumptions(resp.content)
     now = datetime.now(UTC)
     return Assessment(
         assessment_id=f"assess-{finding.finding_id}-single",
@@ -306,13 +338,25 @@ def single_shot_verdict(
         run_id=finding.run_id,
         proposed_status=status,
         rationale=rationale,
+        cvss=cvss,
+        assumptions=assumptions,
         evidence_refs=[o.observation_id for o in finding.observations],
         confidence=confidence,
         provider_id=profile.id,
         model_id=resp.model or model or profile.default_model or "unknown",
         model_version="v1",
         created_at=now,
-        metadata={"single_shot": True, "total_tokens": resp.usage.get("total_tokens", 0)},
+        metadata={
+            "single_shot": True,
+            "total_tokens": resp.usage.get("total_tokens", 0),
+            "verdict_explicit": explicit,
+            "cvss_validation_errors": cvss_errors,
+            "cvss_score_status": "computed"
+            if cvss is not None
+            else "invalid"
+            if cvss_errors
+            else "not_provided",
+        },
     )
 
 
@@ -321,10 +365,10 @@ def pick_review_targets(
     routing: Sequence[dict[str, Any]],
     max_findings: int,
 ) -> list[Finding]:
-    """Deep-lane findings first, then the rest — always bounded.
+    """Các finding luồng sâu trước, sau đó là phần còn lại — luôn có giới hạn.
 
-    Bounding matters on metered/free-tier gateways where every agent turn
-    is a billable request.
+    Việc giới hạn rất quan trọng trên các gateway tính phí/gói miễn phí, nơi mỗi lượt
+    agent là một yêu cầu bị tính phí.
     """
     route_by_id = {str(p.get("finding_id")): str(p.get("route", "")) for p in routing}
     deep = [f for f in findings if route_by_id.get(f.finding_id) in DEEP_ANALYSIS_ROUTES]
@@ -340,7 +384,7 @@ def evidence_for(
     assessment: Assessment,
     run_id: str,
 ) -> list[EvidenceRecord]:
-    """Scanner observations + the model proposal, as validator input."""
+    """Các quan sát của scanner + đề xuất của mô hình, dùng làm đầu vào cho validator."""
     now = datetime.now(UTC)
     records: list[EvidenceRecord] = []
     for obs in finding.observations:
@@ -355,6 +399,11 @@ def evidence_for(
                 source_location=loc or None,
                 tool=obs.tool.value,
                 created_at=now,
+                metadata={
+                    "run_id": run_id,
+                    "origin": "scanner_observation",
+                    "independently_verified": False,
+                },
             )
         )
     verdict = (assessment.proposed_status or "").lower()
@@ -379,7 +428,12 @@ def evidence_for(
             source_description=desc,
             tool=f"{assessment.provider_id}/{assessment.model_id}",
             created_at=now,
-            metadata={"assessment_id": assessment.assessment_id},
+            metadata={
+                "assessment_id": assessment.assessment_id,
+                "run_id": run_id,
+                "origin": "model_proposal",
+                "independently_verified": False,
+            },
         )
     )
     return records
@@ -395,12 +449,13 @@ def run_ai_review(
     model: str | None = None,
     max_findings: int = 10,
     budget: BudgetManager | None = None,
+    scanner_service: Any | None = None,
 ) -> dict[str, Any]:
-    """Investigate bounded targets with the model, validate, apply statuses.
+    """Điều tra các mục tiêu có giới hạn bằng mô hình, xác thực, áp dụng trạng thái.
 
-    Returns a JSON-safe report with assessments, decisions, per-finding
-    outcomes, and provider usage. Never raises for provider problems:
-    failures degrade to ``unresolved`` assessments and ``skipped`` stages.
+    Trả về một báo cáo an toàn cho JSON chứa các đánh giá, quyết định, kết quả
+    theo từng finding và mức sử dụng provider. Không bao giờ ném ngoại lệ khi gặp vấn đề từ provider:
+    các lỗi sẽ tự hạ cấp về đánh giá ``unresolved`` và các giai đoạn ``skipped``.
     """
     report: dict[str, Any] = {
         "enabled": False,
@@ -424,7 +479,12 @@ def run_ai_review(
     try:
         loop, client, profile, own_budget = build_review_agent(
             profile_id,
-            build_tool_handlers(snapshot_root, findings, coverage_summary),
+            build_tool_handlers(
+                snapshot_root,
+                findings,
+                coverage_summary,
+                scanner_service=scanner_service,
+            ),
             model,
             budget,
         )
@@ -438,34 +498,63 @@ def run_ai_review(
     validator = IndependentValidator()
     by_id = {f.finding_id: f for f in findings}
     failures = 0
-    for finding in targets:
+
+    def _investigate_one(finding: Finding) -> tuple[Finding, Assessment]:
         context = {"policy": {}, "source_index": {"snapshot": str(snapshot_root)}}
         assessment = loop.investigate(finding, context)
         _, _, _, explicit = parse_verdict_text(assessment.rationale)
+        explicit = assessment.metadata.get("verdict_explicit") is True or explicit
         if not explicit:
-            # Tool-incapable model (reasoning-only gateway, empty or
-            # tool-less reply): one bounded single-shot verdict with
-            # embedded evidence instead of another multi-turn loop.
+            # Mô hình không hỗ trợ công cụ (gateway chuyên suy luận, phản hồi rỗng hoặc
+            # không dùng công cụ): một kết luận single-shot có giới hạn với
+            # bằng chứng nhúng sẵn thay vì một vòng lặp nhiều lượt khác.
             single = single_shot_verdict(client, finding, str(snapshot_root), profile, model)
             if single is not None:
                 assessment = single
+        return finding, assessment
+
+    if budget is not None and budget.max_requests is not None:
+        investigated = []
+        for finding in targets:
+            if budget.attempts >= budget.max_requests:
+                break
+            investigated.append(_investigate_one(finding))
+    elif len(targets) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        from contextvars import copy_context
+
+        with ThreadPoolExecutor(max_workers=min(4, len(targets))) as pool:
+            pending = [pool.submit(copy_context().run, _investigate_one, f) for f in targets]
+            investigated = [task.result() for task in pending]
+    else:
+        investigated = [_investigate_one(f) for f in targets]
+
+    for finding, assessment in investigated:
         records = evidence_for(finding, assessment, finding.run_id)
         decision = validator.validate(finding.finding_id, finding.status, assessment, records)
         assessment.validation_outcome = decision.outcome
         assessment.validation_decision_id = decision.decision_id
         target = by_id[finding.finding_id]
         target.status = decision.new_status
+        target.metadata["validation_decision"] = decision.model_dump(mode="json")
+        target.metadata["ai_assessments"] = [assessment.model_dump(mode="json")]
         report["targets"].append(finding.finding_id)
         report["assessments"].append(json.loads(assessment.model_dump_json()))
         report["decisions"].append(json.loads(decision.model_dump_json()))
         if decision.new_status == FindingStatus.UNRESOLVED:
             failures += 1
     report["usage"] = own_budget.summary()
-    report["status"] = "completed" if not failures else "partial"
+    attempted = len(report["targets"])
+    deferred = len(targets) - attempted
+    report["status"] = (
+        "skipped" if not attempted else "partial" if failures or deferred else "completed"
+    )
     report["detail"] = (
-        f"{len(targets)} investigated, "
+        f"{attempted} investigated, "
         f"{sum(1 for d in report['decisions'] if d['new_status'] == 'confirmed')} confirmed, "
         f"{sum(1 for d in report['decisions'] if d['new_status'] == 'rejected')} rejected, "
         f"{failures} unresolved"
     )
+    if deferred:
+        report["detail"] += f", {deferred} deferred at request limit"
     return report

@@ -1,45 +1,36 @@
 import type {
   GeneralSettings,
   KeyEntry,
+  ScannerOptions,
   ToolHealth,
   UsageSummary,
 } from "../api/types";
 
-/** Deterministic Phase 2 fixtures: tools, settings, keys, usage. */
+/** Fixture Phase 2 đơn định: tools, settings, keys, usage. */
+
+const fast = ["semgrep", "native-hunt", "gitleaks"];
+export const MOCK_SCANNER_PROFILES: ScannerOptions["profiles"] = {
+  fast,
+  full: [...fast, "trivy", "owasp-dependency-check"],
+};
 
 export const MOCK_TOOLS: ToolHealth[] = [
   {
-    tool: "semgrep",
-    binary: "semgrep",
-    path: "/usr/local/bin/semgrep",
+    tool: "native-hunt",
+    binary: "native-hunt",
+    path: "built-in",
     available: true,
-    version: "1.178.0",
+    version: "0.2.0",
     hint: null,
   },
-  {
-    tool: "gitleaks",
-    binary: "gitleaks",
-    path: "/usr/local/bin/gitleaks",
-    available: true,
-    version: "8.18.4",
-    hint: null,
-  },
-  {
-    tool: "spotbugs",
-    binary: "spotbugs",
+  ...["semgrep", "gitleaks", "trivy", "owasp-dependency-check", "codeql"].map((tool) => ({
+    tool,
+    binary: tool,
     path: null,
     available: false,
     version: null,
-    hint: "Install spotbugs on PATH",
-  },
-  {
-    tool: "owasp-dependency-check",
-    binary: "dependency-check",
-    path: null,
-    available: false,
-    version: null,
-    hint: "Install dependency-check on PATH",
-  },
+    hint: `Install ${tool} on PATH`,
+  })),
 ];
 
 export const MOCK_GENERAL: GeneralSettings = {
@@ -65,9 +56,9 @@ export const MOCK_KEYS: KeyEntry[] = [
 ];
 
 export const MOCK_USAGE: UsageSummary = {
-  total_budget: 50.0,
-  total_spent: 3.42,
-  available: 46.58,
-  by_provider: { "kios-free": 3.42 },
+  requests: 14,
+  prompt_tokens: 41_050,
+  completion_tokens: 7_160,
+  total_tokens: 48_210,
   run_count: 3,
 };

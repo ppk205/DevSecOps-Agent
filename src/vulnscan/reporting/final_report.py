@@ -1,13 +1,13 @@
-"""Final AI-written vulnerability report (+ deterministic fallback).
+"""Báo cáo lỗ hổng cuối cùng do AI viết (+ dự phòng tất định).
 
-The narrative report is the last stage of the pipeline: after scanners,
-Laya routing, model review, and independent validation, one bounded model
-call turns the *validated* findings into a human-readable report
-(txt/md/docx renderings share this single source).
+Báo cáo diễn giải là giai đoạn cuối của pipeline: sau các scanner,
+định tuyến Laya, đánh giá của model, và xác thực độc lập, một lượt gọi
+model có giới hạn sẽ chuyển các finding *đã xác thực* thành báo cáo cho con người đọc
+(các bản render txt/md/docx đều dùng chung nguồn duy nhất này).
 
-When no provider is configured the stage is skipped and the deterministic
-Markdown/HTML/SARIF/JSON renderings remain the report of record — the
-baseline never pretends to be AI-written.
+Khi không có provider nào được cấu hình, giai đoạn này sẽ được bỏ qua và các bản
+render tất định Markdown/HTML/SARIF/JSON vẫn là báo cáo chuẩn — baseline
+không bao giờ giả vờ là do AI viết.
 """
 
 from __future__ import annotations
@@ -17,26 +17,35 @@ import logging
 from collections.abc import Sequence
 from typing import Any
 
+from vulnscan.contracts.enums import FindingStatus, Severity
 from vulnscan.contracts.finding import Finding
+from vulnscan.core.security import sanitize
 from vulnscan.providers.budget import BudgetManager
 from vulnscan.providers.client import ChatMessage, ProviderClient
 from vulnscan.providers.profile_store import load_profile
+from vulnscan.reporting.owasp import append_to_narrative, markdown_section
 
 logger = logging.getLogger(__name__)
 
 
+_REPORT_PROMPT_MAX_CHARS = 6000
+_REPORT_SAMPLE_LIMIT = 12
+_SEVERITY_ORDER = {severity: index for index, severity in enumerate(Severity)}
+
+
 def _finding_brief(f: Finding, decisions: dict[str, dict[str, Any]]) -> str:
-    locs = []
-    for o in f.observations[:3]:
-        if o.location:
-            locs.append(f"{o.location.file_path}:{o.location.line_start} [{o.rule_id}]")
-    dec = decisions.get(f.finding_id, {})
+    location = next((o.location for o in f.observations if o.location), None)
+    where = (
+        f"{location.file_path}:{location.line_start}"
+        if location and len(location.file_path) <= 240
+        else "unknown"
+    )
+    rationale = str(decisions.get(f.finding_id, {}).get("rationale") or "")[:160]
     return (
-        f"- {f.finding_id} | {f.title} | "
-        f"CWE-{f.cwe_category.value if f.cwe_category else 'n/a'} | "
-        f"severity={f.severity.value} | status={f.status.value} | "
-        f"validator: {(dec.get('rationale', '') or '')[:300]}\n"
-        f"  evidence: {'; '.join(locs) or 'no locations'}"
+        f"- {f.finding_id[:80]} | {f.title[:160]} | "
+        f"{f.cwe_category.value if f.cwe_category else 'unclassified'} | "
+        f"{f.severity.value}/{f.status.value} | {where}"
+        + (f" | validator: {rationale}" if rationale else "")
     )
 
 
@@ -67,15 +76,16 @@ def model_only_track_paragraph(
     comparison: dict[str, Any] | None,
     run_metadata: dict[str, Any] | None = None,
 ) -> str:
-    """One-paragraph model-only track summary; ``""`` when nothing to say.
+    """Tóm tắt một đoạn về nhánh chỉ có model; trả về ``""`` khi không có gì để thông báo.
 
-    Counts agreed / model-only / scanner-only (from ``counts``, falling back
-    to bucket lengths) plus per-pass candidate counts when the hunt summary
-    carries them. Tolerant of missing keys everywhere — never raises.
+    Đếm các finding agreed / model-only / scanner-only (từ ``counts``, dự phòng
+    bằng độ dài bucket) cộng với số lượng ứng viên theo từng lượt khi phần tóm tắt hunt
+    có chứa chúng. Chấp nhận các khóa bị thiếu ở mọi nơi — không bao giờ ném ngoại lệ.
     """
     comp = comparison if isinstance(comparison, dict) else {}
     meta = run_metadata if isinstance(run_metadata, dict) else {}
-    counts = comp.get("counts") if isinstance(comp.get("counts"), dict) else {}
+    raw_counts = comp.get("counts")
+    counts = raw_counts if isinstance(raw_counts, dict) else {}
 
     def _num(key: str, bucket: Any) -> int:
         try:
@@ -125,7 +135,7 @@ def model_only_track_paragraph(
 
 
 def comparison_section(comparison: dict[str, Any] | None) -> str:
-    """Vietnamese model-vs-scanner compare block; empty when no comparison."""
+    """Khối so sánh model và scanner bằng tiếng Việt; rỗng khi không có so sánh."""
     if not comparison:
         return ""
     counts = comparison.get("counts", {}) or {}
@@ -159,43 +169,47 @@ def build_report_prompt(
     comparison: dict[str, Any] | None = None,
 ) -> str:
     by_id = {str(d.get("finding_id")): d for d in decisions}
-    briefs = "\n".join(_finding_brief(f, by_id) for f in findings) or "(no findings)"
     counts: dict[str, int] = {}
-    for f in findings:
-        counts[f.status.value] = counts.get(f.status.value, 0) + 1
-    prompt = (
-        "You are a security engineer writing the final vulnerability report "
-        "for a scan. Use ONLY the validated findings below — do not invent "
-        "vulnerabilities, files, or line numbers. Missing evidence means "
-        "'unknown', never 'safe'.\n\n"
-        f"Target: {run_metadata.get('target', 'local')} | "
-        f"commit: {run_metadata.get('commit', 'n/a')} | "
-        f"gate: {run_metadata.get('gate', 'n/a')}\n"
-        f"Status counts: {json.dumps(counts)}\n\n"
-        f"Validated findings:\n{briefs}\n\n"
-        "Write the report in Markdown with exactly these sections:\n"
-        "# Tóm tắt điều hành (2-4 câu, tiếng Việt)\n"
-        "## Phạm vi & phương pháp (nguồn evidence + Laya route + AI review, 1 đoạn ngắn)\n"
-        "## Phát hiện theo mức độ (confirmed trước, mỗi finding: tiêu đề, CWE, "
-        + "vị trí file:line, vì sao nguy hiểm, gợi ý khắc phục 1-2 dòng)\n"
-        "## Kết luận & bước tiếp theo\n"
-        "Keep it factual and bounded: only confirmed/rejected/unresolved "
-        "findings listed above."
+    for finding in findings:
+        counts[finding.status.value] = counts.get(finding.status.value, 0) + 1
+    header = (
+        "Summarize this scan in Vietnamese Markdown. Use only the supplied facts. "
+        "Missing evidence is unknown. Preserve finding statuses and exact locations. "
+        "Use four sections: Tóm tắt điều hành, Phạm vi và phương pháp, "
+        "Phát hiện ưu tiên, Kết luận và bước tiếp theo. "
+        "Comparison and OWASP details are rendered by the application.\n\n"
+        f"Target: {str(run_metadata.get('target', 'local'))[:240]} | "
+        f"commit: {str(run_metadata.get('commit', 'n/a'))[:80]} | "
+        f"gate: {str(run_metadata.get('gate', 'n/a'))[:40]}\n"
+        f"Status counts: {json.dumps(counts)}\n"
     )
-    if comparison:
-        section = comparison_section(comparison)
-        if section:
-            prompt = (
-                prompt + f"\nModel-vs-scanner comparison (JSON counts + buckets):\n"
-                f"{json.dumps(comparison.get('counts', {}))}\n"
-                f"{section}\n"
-                "Add a '## Đối chiếu model vs scanner' section to the report "
-                "covering agreed / model-only / scanner-only items.\n"
-            )
-        track = model_only_track_paragraph(comparison, run_metadata)
-        if track:
-            prompt = prompt + f"\nModel-only track summary (one short paragraph):\n{track}\n"
-    return prompt
+    if comparison and isinstance(comparison.get("counts"), dict):
+        totals = {
+            key: value
+            for key in ("agreed", "model_only", "scanner_only")
+            if type(value := comparison["counts"].get(key)) is int
+        }
+        if totals:
+            header += f"## Đối chiếu model vs scanner: {json.dumps(totals)}\n"
+
+    ordered = sorted(
+        findings,
+        key=lambda f: (f.status != FindingStatus.CONFIRMED, _SEVERITY_ORDER[f.severity]),
+    )
+    lines: list[str] = []
+    used = len(header) + 200  # Reserve space for the sample heading and omission notice.
+    for finding in ordered[:_REPORT_SAMPLE_LIMIT]:
+        line = _finding_brief(finding, by_id)
+        if used + len(line) + 1 > _REPORT_PROMPT_MAX_CHARS:
+            break
+        lines.append(line)
+        used += len(line) + 1
+    sample = "\n".join(lines) or "(no findings)"
+    omitted = len(findings) - len(lines)
+    return (
+        f"{header}\nFinding samples ({len(lines)} of {len(findings)}):\n{sample}\n"
+        f"{omitted} omitted from the model input. Full details are in the scan exports."
+    )
 
 
 def deterministic_narrative(
@@ -205,7 +219,7 @@ def deterministic_narrative(
     *,
     comparison: dict[str, Any] | None = None,
 ) -> str:
-    """Template fallback used when no provider is configured."""
+    """Template dự phòng được sử dụng khi không có provider nào được cấu hình."""
     by_id = {str(d.get("finding_id")): d for d in decisions}
     lines = [
         "# Báo cáo lỗ hổng (tổng hợp từ evidence, chưa qua AI)",
@@ -227,7 +241,7 @@ def deterministic_narrative(
         dec = by_id.get(f.finding_id, {})
         lines.append(f"## {f.title} [{f.status.value}]")
         lines.append(
-            f"CWE-{f.cwe_category.value if f.cwe_category else 'n/a'} | severity={f.severity.value}"
+            f"{f.cwe_category.value if f.cwe_category else 'Unclassified'} | severity={f.severity.value}"
         )
         for o in f.observations[:5]:
             if o.location:
@@ -235,7 +249,7 @@ def deterministic_narrative(
         if dec.get("rationale"):
             lines.append(f"Validator: {dec['rationale']}")
         lines.append("")
-    return "\n".join(lines)
+    return str(sanitize("\n".join(lines))).rstrip() + "\n\n" + markdown_section(findings) + "\n"
 
 
 def run_final_report(
@@ -248,7 +262,7 @@ def run_final_report(
     budget: BudgetManager | None = None,
     comparison: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """One bounded model call → narrative Markdown. Never raises."""
+    """Một lượt gọi model có giới hạn → Markdown diễn giải. Không bao giờ ném ngoại lệ."""
     report: dict[str, Any] = {
         "stage": "final_report",
         "status": "skipped",
@@ -278,11 +292,22 @@ def run_final_report(
         report["provider"] = profile.id
         report["ai_written"] = True
         if resp.content.strip():
+            comparison_text = comparison_section(comparison)
+            track = model_only_track_paragraph(comparison, run_metadata)
+            narrative = "\n\n".join(
+                part.strip() for part in (resp.content, comparison_text, track) if part.strip()
+            )
+            report["markdown"] = append_to_narrative(str(sanitize(narrative)), findings)
             report["status"] = "completed"
-            report["detail"] = f"{resp.usage.get('total_tokens', 0)} tokens"
+            reported_tokens = resp.usage.get("total_tokens")
+            report["detail"] = (
+                f"{reported_tokens} reported tokens"
+                if type(reported_tokens) is int
+                else "Token count unavailable"
+            )
         else:
-            # Empty model reply: keep a deterministic narrative so the
-            # report file is never 0 bytes; mark partial, not failed.
+            # Phản hồi của model rỗng: duy trì phần diễn giải tất định để
+            # file báo cáo không bao giờ có kích thước 0 byte; đánh dấu partial chứ không phải failed.
             report["markdown"] = deterministic_narrative(
                 findings, decisions, run_metadata, comparison=comparison
             )

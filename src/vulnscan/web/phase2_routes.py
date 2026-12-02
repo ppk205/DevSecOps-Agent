@@ -1,14 +1,15 @@
-"""Phase 2 JSON surface (PIT WALL Home / New Scan / Keys).
+"""Bề mặt JSON Phase 2 (PIT WALL Home / New Scan / Keys).
 
-Thin over existing services: tools via adapter ``which`` probes, keys via
-project-local ``.env`` + ``.providers/*.json``, usage vs the USD 50 ceiling.
-Mounted from :func:`vulnscan.web.app.create_app` via :func:`register_phase2`.
+Lớp mỏng trên các service hiện có: tools thông qua đầu dò adapter ``which``, keys qua
+``.env`` cục bộ dự án + ``.providers/*.json``, usage là tổng số token do provider báo cáo.
+Được gắn kết từ :func:`vulnscan.web.app.create_app` thông qua :func:`register_phase2`.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -16,7 +17,7 @@ from typing import Any
 
 import httpx
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy.orm import Session
 
 from vulnscan.infra.envfile import EnvFile
@@ -27,7 +28,6 @@ from vulnscan.providers.profile_store import (
     save_profile,
 )
 from vulnscan.web.phase2 import (
-    BUDGET_TOTAL_USD,
     aggregate_usage,
     key_status,
     key_value,
@@ -38,6 +38,20 @@ from vulnscan.web.phase2 import (
 )
 
 router = APIRouter()
+
+
+def _profile_id(profile: str) -> str:
+    # The contract pattern also keeps the ID safe to use as a profile file name.
+    from vulnscan.contracts.provider import PROFILE_ID_PATTERN
+
+    slug = profile.strip().lower()
+    if not re.fullmatch(PROFILE_ID_PATTERN, slug):
+        raise HTTPException(
+            422,
+            "Invalid profile ID: use 3-64 lowercase letters, digits or hyphens, "
+            "starting with a letter (for example deepseek-test).",
+        )
+    return slug
 
 
 def _session(request: Request) -> Session:
@@ -75,10 +89,18 @@ class ScanCreateIn(BaseModel):
     checkout_path: str | None = None
     profile: str | None = "fast"
     tools: list[str] | None = None
-    ai_review: bool = False
+    # None keeps the older rule: Hunt also turns on AI review and AI report.
+    ai_review: bool | None = None
+    ai_report: bool | None = None
+    laya: bool | None = None
+    fail_on: str | None = None
+    # False turns every model stage off (no source excerpt leaves the machine).
+    # None, from older clients, keeps the mode and switches they sent.
+    allow_cloud_model: bool | None = None
     provider_profile: str | None = None
     provider_model: str | None = None
     max_ai_findings: int | None = 10
+    max_model_requests: int | None = Field(default=None, ge=0)
     timeout: int | None = None
     max_files: int | None = None
     mode: str | None = "deterministic"
@@ -146,7 +168,12 @@ def _tallies_for_run(
 
 @router.get("/api/tools")
 def api_tools(verify: bool = Query(default=False)) -> dict[str, Any]:
-    return {"tools": probe_tools(with_versions=verify)}
+    from vulnscan.core.config import PROFILES
+
+    return {
+        "tools": probe_tools(with_versions=verify),
+        "profiles": {name: [tool.value for tool in tools] for name, tools in PROFILES.items()},
+    }
 
 
 @router.get("/api/settings")
@@ -193,9 +220,7 @@ def api_key_put(profile: str, body: KeyPutIn) -> dict[str, Any]:
     from vulnscan.contracts.enums import ProviderProtocol
     from vulnscan.contracts.provider import ProviderProfile
 
-    slug = profile.strip().lower()
-    if not slug.replace("-", "").replace("_", "").isalnum() or len(slug) < 3 or len(slug) > 64:
-        raise HTTPException(422, "Invalid profile id")
+    slug = _profile_id(profile)
     raw = (body.api_key or "").strip()
     if not raw:
         raise HTTPException(422, "Refusing to store an empty secret")
@@ -215,23 +240,28 @@ def api_key_put(profile: str, body: KeyPutIn) -> dict[str, Any]:
         if body.default_model is not None
         else (existing.default_model if existing else None)
     )
-    # Preserve custom headers (e.g. opencode session routing) — a key-only
-    # update must not wipe profile transport settings.
+    # Giữ lại các custom header (ví dụ định tuyến phiên opencode) — việc chỉ cập nhật
+    # key không được xóa các thiết lập transport của profile.
     headers = dict(existing.headers) if existing and existing.headers else {}
     metadata = dict(existing.metadata) if existing and existing.metadata else {}
+    try:
+        saved = ProviderProfile(
+            id=slug,
+            label=label,
+            protocol=ProviderProtocol.OPENAI_COMPATIBLE,
+            base_url=base_url,
+            api_key_env=api_key_env,
+            models=models,
+            default_model=default_model,
+            headers=headers,
+            metadata=metadata,
+        )
+    except ValidationError as exc:
+        fields = ", ".join(str(error["loc"][0]) for error in exc.errors())
+        raise HTTPException(422, f"Invalid provider profile field: {fields}") from None
+    # Validate before storing: a rejected profile must not leave an orphan key.
     # Key stays in process env / project .env only — never on the profile JSON.
     EnvFile().set(api_key_env, raw)
-    saved = ProviderProfile(
-        id=slug,
-        label=label,
-        protocol=ProviderProtocol.OPENAI_COMPATIBLE,
-        base_url=base_url,
-        api_key_env=api_key_env,
-        models=models,
-        default_model=default_model,
-        headers=headers,
-        metadata=metadata,
-    )
     save_profile(saved)
     status = key_status(api_key_env)
     return {
@@ -246,7 +276,7 @@ def api_key_put(profile: str, body: KeyPutIn) -> dict[str, Any]:
 
 @router.delete("/api/settings/keys/{profile}")
 def api_key_delete(profile: str) -> dict[str, Any]:
-    slug = profile.strip().lower()
+    slug = _profile_id(profile)
     try:
         existing = load_profile(slug)
     except FileNotFoundError:
@@ -258,7 +288,7 @@ def api_key_delete(profile: str) -> dict[str, Any]:
 
 @router.post("/api/settings/keys/{profile}/test")
 def api_key_test(profile: str) -> dict[str, Any]:
-    slug = profile.strip().lower()
+    slug = _profile_id(profile)
     try:
         existing = load_profile(slug)
     except FileNotFoundError:
@@ -269,11 +299,18 @@ def api_key_test(profile: str) -> dict[str, Any]:
     model = existing.default_model or (existing.models[0] if existing.models else "gpt-4o-mini")
     url = existing.base_url.rstrip("/") + "/chat/completions"
     started = time.monotonic()
+    req_headers = {
+        "Authorization": f"Bearer {secret}",
+        "Content-Type": "application/json",
+        **(existing.headers or {}),
+    }
+    from vulnscan.providers.client import _make_http_client
+
     try:
-        with httpx.Client(timeout=10.0) as client:
+        with _make_http_client(timeout=10.0) as client:
             real = client.post(
                 url,
-                headers={"Authorization": f"Bearer {secret}", "Content-Type": "application/json"},
+                headers=req_headers,
                 json={
                     "model": model,
                     "messages": [{"role": "user", "content": "ping"}],
@@ -368,9 +405,14 @@ def api_scans_create(
         "profile": profile,
         "tools": list(body.tools or []),
         "ai_review": body.ai_review,
+        "ai_report": body.ai_report,
+        "laya": body.laya,
+        "fail_on": body.fail_on,
+        "allow_cloud_model": body.allow_cloud_model,
         "provider_profile": body.provider_profile,
         "provider_model": body.provider_model,
         "max_ai_findings": body.max_ai_findings or 10,
+        "max_model_requests": body.max_model_requests,
         "timeout": body.timeout,
         "max_files": body.max_files,
         "mode": (body.mode or "deterministic").strip(),
@@ -425,12 +467,12 @@ def api_scans_create(
 def _execute_web_scan(
     db_path: str, output_dir: str, public_id: str, params: dict[str, Any]
 ) -> None:
-    """Run the real pipeline in the background, adopting the queued row.
+    """Chạy pipeline thực sự trong chế độ nền, tiếp nhận dòng trong hàng đợi.
 
-    Failures are recorded on the run (never silent): the live page polls
-    the same run id and shows the error instead of spinning forever.
+    Lỗi được ghi lại trên lượt chạy (không bao giờ im lặng): trang trực tiếp poll
+    cùng run id và hiển thị lỗi thay vì quay vô tận.
     """
-    from vulnscan.core.config import resolve_config
+    from vulnscan.core.config import resolve_config, resolve_model_config
     from vulnscan.core.scan_service import ScanService
     from vulnscan.core.source import resolve_source
     from vulnscan.storage.database import get_session
@@ -460,21 +502,31 @@ def _execute_web_scan(
             raise ValueError(f"Unknown scan mode: {mode}")
         # Hunt without an explicit provider auto-resolves the default keyed
         # profile inside the service; without any key it skips with a reason.
+        # Explicit review/report choices win; None keeps the Hunt-implies-both rule.
+        ai_review = params.get("ai_review")
+        ai_report = params.get("ai_report")
+        if params.get("allow_cloud_model") is False:
+            mode, ai_review, ai_report = "deterministic", False, False
         config = resolve_config(
             params.get("profile") or "fast",
             None,
-            fail_on="high",
+            fail_on=params.get("fail_on") or "high",
             output_dir=output_dir,
             timeout=params.get("timeout"),
             max_files=params.get("max_files"),
-            ai_review=params.get("ai_review") or mode == "hunt",
+            laya=params.get("laya"),
+            ai_review=mode == "hunt" if ai_review is None else ai_review,
             provider_profile=params.get("provider_profile"),
             provider_model=params.get("provider_model"),
-            ai_report=bool(params.get("provider_profile")) or mode == "hunt",
+            ai_report=(bool(params.get("provider_profile")) or mode == "hunt")
+            if ai_report is None
+            else ai_report,
             max_ai_findings=params.get("max_ai_findings") or 10,
+            max_model_requests=params.get("max_model_requests"),
             tools=params.get("tools") or None,
             mode=mode,
         )
+        config = resolve_model_config(config)
     except Exception as exc:  # noqa: BLE001 - record config errors on the run, never raise from worker
         _fail(f"Invalid scan configuration: {exc}")
         return
@@ -496,7 +548,7 @@ def _execute_web_scan(
 
 
 def register_phase2(app: Any, db_engine: Any) -> None:
-    """Mount the Phase 2 router and expose the engine for request sessions."""
+    """Gắn router Phase 2 và cung cấp engine cho các phiên request."""
     app.state.db_engine = db_engine
     app.include_router(router)
-    _ = (BUDGET_TOTAL_USD, EnvFile, os.environ, Path, time)
+    _ = (EnvFile, os.environ, Path, time)

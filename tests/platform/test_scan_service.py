@@ -109,11 +109,69 @@ def service(tmp_path):
     leaks = FixtureAdapter()
     leaks.tool = ToolName.GITLEAKS
     registry.register(leaks)
+    native = FixtureAdapter()
+    native.tool = ToolName.NATIVE_HUNT
+    registry.register(native)
     return ScanService(str(tmp_path / "runs.db"), registry)
 
 
 def settings(tmp_path, **kwargs):
     return ScanConfig(output_dir=str(tmp_path / "reports"), **kwargs)
+
+
+def test_fr49_scan_keeps_one_request_cap_across_review_and_report(
+    service, checkout, tmp_path, monkeypatch
+):
+    from vulnscan.ai import review
+    from vulnscan.providers.budget import BudgetExhausted
+    from vulnscan.reporting import final_report
+
+    budgets = []
+
+    def review_with_one_attempt(*args, budget, **kwargs):
+        budgets.append(budget)
+        budget.reserve_request()
+        return {
+            "status": "completed",
+            "detail": "fixture",
+            "decisions": [],
+            "usage": {},
+            "assessments": [],
+        }
+
+    def report_with_no_attempts_left(*args, budget, **kwargs):
+        budgets.append(budget)
+        with pytest.raises(BudgetExhausted):
+            budget.reserve_request()
+        return {
+            "status": "skipped",
+            "detail": "request cap",
+            "markdown": "# Fixture",
+            "ai_written": False,
+            "model": "",
+            "provider": "",
+        }
+
+    monkeypatch.setattr(review, "run_ai_review", review_with_one_attempt)
+    monkeypatch.setattr(final_report, "run_final_report", report_with_no_attempts_left)
+    result = service.run(
+        str(checkout),
+        settings(
+            tmp_path,
+            mode="deterministic",
+            laya=False,
+            provider_profile="fake-profile",
+            ai_review=True,
+            ai_report=True,
+            max_model_requests=1,
+        ),
+    )
+    assert result["status"] == "completed"
+    assert len(budgets) == 2 and budgets[0] is budgets[1]
+    assert result["ai_usage"]["http_attempts"] == 1
+    assert result["ai_usage"]["max_model_requests"] == 1
+    assert not {"cost_usd", "total_spent", "total_budget"} & result["ai_usage"].keys()
+    assert result["duration_seconds"] >= 0
 
 
 def test_fr70_persist_export_restart_and_retry(service, checkout, tmp_path):
@@ -164,6 +222,25 @@ def test_fr72_missing_coverage_cannot_pass(service, checkout, tmp_path, monkeypa
     assert any("missing coverage" in e for e in result["errors"])
 
 
+def test_fr72_ci_runs_the_configured_scanners_without_a_provider(
+    service, checkout, tmp_path, monkeypatch
+):
+    from vulnscan.providers import profile_store
+
+    def unexpected_provider_lookup():
+        pytest.fail("CI must not look up a model provider")
+
+    monkeypatch.setattr(profile_store, "default_profile", unexpected_provider_lookup)
+    result = service.run(str(checkout), settings(tmp_path, ci=True))
+
+    assert result["exit_code"] == 0
+    assert {scanner["tool"] for scanner in result["scanner_results"]} == {
+        "semgrep",
+        "native-hunt",
+        "gitleaks",
+    }
+
+
 def test_fr73_dirty_checkout_requires_explicit_manifest(checkout, tmp_path):
     (checkout / "Example.java").write_text("class Changed {}")
     with pytest.raises(ValueError, match="dirty checkout"):
@@ -206,12 +283,12 @@ def test_dr09_recovery_preserves_results(service, checkout, tmp_path):
 
 def test_qr21_cancel_retains_completed_scanner_evidence(service, checkout, tmp_path):
     def cancel(event):
-        if event.stage == "semgrep" and event.status == "completed":
+        if event.stage == "native-hunt" and event.status == "completed":
             service.cancel(service.history()[0]["id"])
 
     result = service.run(str(checkout), settings(tmp_path), on_event=cancel)
     assert result["exit_code"] == 130
-    assert len(result["scanner_results"]) == 1
+    assert [scanner["tool"] for scanner in result["scanner_results"]] == ["native-hunt"]
     assert Path(result["summary_path"]).exists()
 
 
@@ -230,6 +307,7 @@ def test_qr22_subprocess_credentials_excluded_and_cancelled(monkeypatch):
 
 
 def test_ir15_cli_uses_same_gate(service, checkout, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("vulnscan.core.scan_service.ScanService", lambda _: service)
     result = CliRunner().invoke(
         app, ["scan-run", "--checkout", str(checkout), "--out", str(tmp_path / "reports"), "--json"]
@@ -332,7 +410,8 @@ def test_local_runtime_files_do_not_dirty_the_source_snapshot(service, checkout)
     assert strict["exit_code"] == 2
 
 
-def test_ir15_database_failure_is_execution_exit_two(tmp_path):
+def test_ir15_database_failure_is_execution_exit_two(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     result = CliRunner().invoke(
         app, ["scan-run", "--db-path", str(tmp_path), "--out", str(tmp_path / "reports"), "--json"]
     )

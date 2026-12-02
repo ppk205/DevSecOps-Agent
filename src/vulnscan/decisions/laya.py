@@ -1,4 +1,4 @@
-"""Lazy, failure-safe adapter for the local Laya decision model."""
+"""Adapter an toàn trước sự cố, tải trễ cho mô hình quyết định Laya cục bộ."""
 
 from __future__ import annotations
 
@@ -33,8 +33,21 @@ from .state import build_evidence_state, model_state
 _LOADER_TYPE = Callable[[], Any]
 
 
-_WORKER_PYTHON = os.environ.get("LAYA_WORKER_PYTHON", "").strip() or sys.executable
-_WORKER_DEVICE = os.environ.get("LAYA_DEVICE", "cpu").strip().lower() or "cpu"
+def _worker_python() -> str:
+    configured = os.environ.get("LAYA_WORKER_PYTHON", "").strip()
+    if configured:
+        return configured
+    module = Path(__file__).resolve()
+    if sys.platform == "win32" and module.parents[2].name == "src":
+        root = module.parents[3] / ".tools" / "laya-windows"
+        for environment in (".venv-cuda", ".venv"):
+            python = root / environment / "Scripts" / "python.exe"
+            if python.is_file():
+                return str(python)
+    return sys.executable
+
+
+_WORKER_PYTHON = _worker_python()
 _process_worker = JSONWorker([_WORKER_PYTHON, "-m", "vulnscan.decisions.model_worker"])
 atexit.register(_process_worker.close)
 
@@ -114,11 +127,11 @@ def _parse_answer(name: str, raw: Any, question: DecisionQuestion) -> DecisionAn
 
 
 class LayaDecisionBackend:
-    """Adapter around ``laya.load(...).predict(...)``.
+    """Adapter bao bọc ``laya.load(...).predict(...)``.
 
-    The adapter is intentionally injectable so unit tests never download a
-    model. In production it lazy-loads the optional package once and converts
-    failures into structured results.
+    Adapter được cố ý thiết kế để có thể inject được nhằm giúp unit test không bao giờ tải
+    mô hình xuống. Trong môi trường production, nó tải trễ gói tùy chọn một lần
+    và chuyển đổi các lỗi thành kết quả có cấu trúc.
     """
 
     def __init__(
@@ -143,7 +156,11 @@ class LayaDecisionBackend:
         self._agent: Any | None = None
         self.model_id = model_id
         self.model_revision = model_revision
-        self.device = device if device != "unknown" else _WORKER_DEVICE
+        self.device = (
+            os.environ.get("LAYA_DEVICE", "").strip().lower() or "auto"
+            if device in {"auto", "unknown"}
+            else device
+        )
         self.max_input_chars = max_input_chars
         self.max_input_tokens = max_input_tokens
         self.timeout_seconds = timeout_seconds
@@ -153,8 +170,6 @@ class LayaDecisionBackend:
     def _load(self) -> Any:
         if self._agent is None:
             if self._agent_loader is None:
-                if self.worker is _process_worker and importlib.util.find_spec("laya") is None:
-                    raise ImportError("Laya optional dependency is not installed")
                 raise RuntimeError("Model loading belongs to the child worker")
             self._agent = self._agent_loader()
         return self._agent
@@ -201,7 +216,11 @@ class LayaDecisionBackend:
             if self._dependency_error is not None:
                 raise ImportError(self._dependency_error)
             if self._agent_loader is None:
-                if self.worker is _process_worker and importlib.util.find_spec("laya") is None:
+                if (
+                    self.worker is _process_worker
+                    and _WORKER_PYTHON == sys.executable
+                    and importlib.util.find_spec("laya") is None
+                ):
                     raise ImportError("Laya optional dependency is not installed")
                 reply = self.worker.call(
                     "predict_batch",

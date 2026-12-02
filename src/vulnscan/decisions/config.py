@@ -1,8 +1,7 @@
-"""Load and validate the optional Laya runtime configuration."""
+"""Tải và xác thực cấu hình runtime Laya tùy chọn."""
 
 from __future__ import annotations
 
-import importlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,28 +18,9 @@ _TRUE_MODES = {"shadow", "advisory", "off"}
 _FALSE_MODES = {"off", "disabled"}
 
 
-def _import_torch() -> bool:
-    """Import torch lazily; unit tests must never require the heavy dep."""
-    try:
-        importlib.import_module("torch")
-    except ImportError:
-        return False
-    return True
-
-
-def _torch_cuda_ok() -> bool:
-    """True only when CUDA is importable *and* a device answers."""
-    try:
-        torch = importlib.import_module("torch")
-
-        return bool(torch.cuda.is_available())
-    except (ImportError, RuntimeError):
-        return False
-
-
 @dataclass(frozen=True)
 class LayaConfig:
-    """Validated Laya settings; defaults keep the baseline behaviour intact."""
+    """Các cài đặt Laya đã được xác thực; giá trị mặc định giữ nguyên hành vi cơ sở."""
 
     enabled: bool = False
     mode: str = "shadow"
@@ -56,15 +36,11 @@ class LayaConfig:
     affects_finding_status: bool = False
 
     def validate(self) -> None:
-        """Reject configurations that could grant Laya status authority."""
+        """Từ chối các cấu hình có thể cấp cho Laya quyền quyết định trạng thái."""
         if self.mode not in _TRUE_MODES | _FALSE_MODES:
             raise ValueError(f"unsupported Laya mode: {self.mode!r}")
-        if self.device not in {"auto", "cuda", "cpu"}:
-            raise ValueError("device must be one of: auto, cuda, cpu")
-        if self.device == "cuda":
-            _import_torch()
-            if not _torch_cuda_ok():
-                raise ValueError("device 'cuda' requested but torch.cuda is unavailable")
+        if self.device not in {"auto", "cuda", "vulkan", "cpu"}:
+            raise ValueError("device must be one of: auto, cuda, vulkan, cpu")
         if self.batch_size < 1:
             raise ValueError("batch_size must be >= 1")
         if self.max_input_tokens < 1:
@@ -78,7 +54,7 @@ class LayaConfig:
 
 
 def load_config(path: str | Path | None = None) -> LayaConfig:
-    """Load config from JSON; a missing file yields the safe defaults."""
+    """Tải cấu hình từ JSON; tệp bị thiếu sẽ trả về các giá trị mặc định an toàn."""
     if path is None:
         return LayaConfig()
     file = Path(path)

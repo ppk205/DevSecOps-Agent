@@ -1,12 +1,83 @@
 # Implementation Plan — DevSecOps-Agent
 
-**Version:** 1.1
+**Version:** 1.2
 **Status:** In progress — T00–T10 implemented; T09 evaluated on JVA-bookstore
 **Related:** [SRS.md](SRS.md), [TEST-PLAN.md](TEST-PLAN.md), [../.planning/AGENT-HANDOFF.md](../.planning/AGENT-HANDOFF.md), [Laya decision-routing plan](../.hermes/plans/2026-09-23_000000-laya-decision-routing.md)
 
 ---
 
 ## 1. Ownership
+
+The Python web root now redirects to `/app/`, and notification settings are
+visible in the React navigation. The older run/finding pages and native Go
+dashboard remain while their replacement and client parity are incomplete
+(FR-66, FR-75).
+
+Notification feed reads no longer send the legacy `WEBHOOK_URL` gate-failure
+request. Local feed records remain. The shared service, CLI and web settings
+support signed generic webhooks; terminal controls and end-to-end parity remain
+in progress (FR-75).
+
+Validation/scoring correction (2026-11-04, FR-50/53/56): the validator now
+requires scoped independent evidence with explicit polarity and provenance for
+terminal status. Model confidence, raw detections, duplicate identities,
+conflicting evidence and incomplete/fixed-variant procedures cannot provide
+confirmation. The current evidence adapter labels scanner/model records as
+non-independent; a general semantic source verifier is still not implemented.
+
+CVSS uses pinned FIRST v4.0 MacroVector tables/interpolation, strict syntax and
+eleven Base metrics. Base and contextual scores are separate; incomplete input
+remains unscored. Assessment construction recomputes numbers, and both review
+paths preserve vector assumptions and score errors. Finding metadata retains
+the assessment/decision. A parsed explicit verdict no longer triggers a second
+model call merely because its extracted rationale omitted the JSON wrapper.
+These changes add no dependency or automatic source-verification capability.
+See [VALIDATOR-CVSS.md](VALIDATOR-CVSS.md).
+
+Report update (2026-11-04, FR-61/68): `reporting/owasp.py` bundles OWASP Top
+10:2025 category-specific mapped-CWE lists. The shared report generator adds
+the same cross-reference to human formats and JSON/SARIF metadata. Primary and
+secondary normalized labels participate; each category counts a finding once.
+Per-CWE rows preserve finding IDs and status counts. Exact unmapped labels stay
+unmapped, and empty categories do not establish coverage. The final narrative
+appends the deterministic section after any model response or fallback. This
+adds no scanners, dependency, provider call or finding-status decision. Reference
+sources and regeneration instructions are in [OWASP-REPORTING.md](OWASP-REPORTING.md).
+
+Notification implementation update (2026-11-04, SRS FR-75): shared Python
+delivery creates one digest per run/destination. ScanService invokes it after
+terminal persistence; native deterministic completion invokes the same service
+over version-1 JSONL. SQLite migration 7 adds a delivery ledger with a unique
+run/channel key and atomic send claims. Pending, sending, sent, failed, unknown
+and unconfigured outcomes remain separate from scan/finding status. Preferences
+store environment references only. CLI, native/Textual F6/F7 and the dashboard
+offer event selection. Defaults disable delivery; no old drafts are flushed on
+settings saves or reads. Offline tests replace only HTTP transport, while native
+integration exercises the actual EXE, bridge, digest creation and payloads.
+
+Current implementation update (2026-11-04): the native EXE now routes Hunt,
+AI-review and AI-report scans through the existing Python ScanService. Native
+deterministic execution remains available. Both paths use the shared database,
+run identity, history, reports and cancellation boundaries. AI retries preserve
+the saved configuration and use the Python retry path.
+
+Workspace exposes scan mode, provider/model choices and bounded review settings.
+The `provider-setup` CLI guides local provider and key configuration without
+contacting the provider; `provider-add` remains available for scripted setup.
+Effective review shows provider readiness. Activity records call/tool progress
+and returned explanations; finding details retrieve assessments for the matching
+run and finding. Provider message serialization now includes tool-call IDs and
+the selected model. Profiles resolve from the same project root as EnvFile.
+
+Verification uses synthetic HTTP responses through the real EXE/bridge/parser
+and investigation loop. This establishes execution and display behavior. Live
+provider health, model accuracy, monetary price estimates, full prompt transcripts
+and token-by-token streaming remain outside the verified implementation. Actual
+checks and remaining failures are recorded in
+[NATIVE-AI-VERIFICATION-2026-11-04.md](NATIVE-AI-VERIFICATION-2026-11-04.md).
+
+These additions trace to SRS FR-48/49/71, IR-11/12/13 and QR-21. The historical
+task results below retain their original evidence and limitations.
 
 | Area | Owner | Exclusive paths |
 |------|-------|-----------------|
