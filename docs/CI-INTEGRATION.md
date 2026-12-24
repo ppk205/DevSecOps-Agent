@@ -80,4 +80,5 @@ exact `X.Y.Z`. The workflow freezes main, checks version agreement, runs all che
 and full integration against that commit, builds one wheel/sdist set, and publishes
 `vX.Y.Z` with SHA-256 checksums. Tags never move and uploaded assets never overwrite.
 A matching rerun may finish a draft release; any different commit or asset aborts.
-Reruns reuse the dispatch commit even if main advances. No PyPI/GHCR or moving major tags are published.
+Reruns reuse the dispatch commit even if main advances. The workflow publishes no PyPI package,
+GHCR image or moving major tag. The GHCR images described in the README are pushed manually.

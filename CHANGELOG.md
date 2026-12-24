@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Add `ci/launch.py setup`, which installs everything needed to run without
+  starting the app. The launcher now downloads uv, Node.js, Go and Trivy when
+  they are missing, as it already did for Gitleaks. Downloads are pinned,
+  checksum-verified and need no administrator rights. A Node.js version that
+  Vite rejects is no longer used for the web UI build.
+- Add a root `Dockerfile` and `compose.yaml` for the Python application, web UI,
+  Semgrep, native-hunt, Gitleaks and Trivy. The dashboard stays on localhost.
+- Regenerate the `requirements*.lock` exports, which lacked `python-docx`. Installs
+  from them, including the GitHub Action, failed when a scan wrote its Word report.
+- Record `sse-starlette` in `uv.lock`. It was declared in `pyproject.toml` but only
+  installed through the `scanners` extra, so other installs could not start the web UI.
+- Download only the Laya checkpoint that is used (about 850 MB instead of 2.4 GB), and
+  make `laya-check --load-model` load the pinned revision instead of the newest one.
+- Add `ci/laya.Dockerfile`, an optional CPU-only Laya layer over the application image.
+- Publish `ghcr.io/ppk205/devsecops-agent` as `0.3.0` and `0.3.0-laya`, pushed manually.
+
 - Keep aggregate token totals unavailable when a run with model calls omits
   usage, instead of displaying a partial sum as the complete total.
 

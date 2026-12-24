@@ -1,0 +1,16 @@
+# PORT=8010 SCAN_DIR=/path/to/repos docker compose up --build
+services:
+  agent:
+    build: .
+    image: devsecops-agent:0.3.0
+    command: ["serve", "--host", "127.0.0.1", "--port", "${PORT:-8000}"]
+    # The dashboard refuses non-localhost addresses (SRS QR-11), so a published
+    # port could not reach it. Host networking keeps it on the host's 127.0.0.1.
+    network_mode: host
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - data:/data
+      - ${SCAN_DIR:-.}:/scan:ro
+volumes:
+  data:

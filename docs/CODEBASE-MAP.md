@@ -149,6 +149,7 @@ Trong PowerShell, gán `$env:DEVSECOPS_NATIVE = 'python'`; trong Bash, dùng `ex
 [ci/launch.py](../ci/launch.py) dùng thư viện chuẩn và tìm root từ vị trí của tệp. Các ví dụ sau là lệnh để người dùng chủ động chạy; việc viết bản đồ này không chạy launcher hoặc cài dependency.
 
 ```text
+python ci/launch.py setup
 python ci/launch.py
 python ci/launch.py web --host 127.0.0.1 --port 8000
 python ci/launch.py go tui
@@ -157,7 +158,9 @@ python ci/launch.py cli scan-list
 
 Luồng mặc định là `web`: chuẩn bị Python, tìm/cài Gitleaks khi thiếu, chuẩn bị frontend rồi chạy Python `serve` tại `http://127.0.0.1:8000/app/`. Mode `go` chuẩn bị binary native và đặt interpreter Python cho nó. Mode `cli` gọi module CLI; mode này vẫn tuân theo dispatch trong `main.py`, không tự ép mọi lệnh vào Python.
 
-Khi có `uv`, launcher chạy `uv sync --frozen --inexact --extra scanners` mỗi lần khởi động; `--inexact` giữ lại extra đã cài. Khi thiếu `uv` nhưng môi trường đã tồn tại, nó dùng môi trường đó. Frontend chỉ chạy `npm ci` hoặc build khi đầu ra thiếu/cũ hơn nguồn. Go chỉ build khi binary thiếu/cũ hơn nguồn; nếu thiếu SDK nhưng có binary cũ, launcher có thể dùng binary đó và báo rõ.
+Mode `setup` cài đủ môi trường Python, Gitleaks, Trivy và bản build web UI rồi dừng, không khởi động ứng dụng. Launcher tải `uv`, Node.js, Go (chỉ cho mode `go`) vào `.tools/` khi máy chưa có bản dùng được; mỗi bản tải đều ghim phiên bản và kiểm tra SHA-256. [Dockerfile](../Dockerfile) và [compose.yaml](../compose.yaml) đóng gói ứng dụng Python cùng web UI.
+
+Khi có `uv`, launcher chạy `uv sync --frozen --inexact --extra scanners` mỗi lần khởi động; `--inexact` giữ lại extra đã cài. Khi thiếu `uv` nhưng môi trường đã tồn tại, nó dùng môi trường đó. Frontend chỉ chạy `npm ci` hoặc build khi đầu ra thiếu/cũ hơn nguồn. Go chỉ build khi binary thiếu/cũ hơn nguồn; nếu thiếu SDK, launcher tải Go; khi tải lỗi nhưng có binary cũ, launcher dùng binary đó và báo rõ.
 
 Gitleaks được tải ở phiên bản ghim 8.24.2, kiểm tra SHA-256 và đặt vào thư mục script của virtualenv. Đây là launcher có thể truy cập mạng, cài gói và tải binary, không phải lệnh kiểm tra offline. Nó không tự cài Java, SpotBugs, Dependency-Check, CodeQL hay extra `laya`. Tệp launcher đã được Git theo dõi; phiên cập nhật tài liệu này không chạy nó.
 

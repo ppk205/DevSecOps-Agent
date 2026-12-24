@@ -3,7 +3,7 @@
 **Project**: DevSecOps-Agent — Automated Vulnerability Scanning and Assessment for Java Servlet/JSP Applications
 
 **Document ID**: SRS-001  
-**Version**: 1.7 (independent evidence decisions and CVSS v4.0 correction)
+**Version**: 1.8 (one-command setup and application container)
 **Status**: Approved implementation baseline
 **Authors**: Tran Doan Hoa (23162026), Nguyen Minh Khoi (23162046)  
 **Supervisor**: Nguyen Thi Thanh Van
@@ -11,6 +11,9 @@
 ---
 
 ## 1. Introduction
+
+**Revision 1.8 — 2026-12-24:** QR-20 adds the one-command setup and the
+application container.
 
 **Revision 1.7 — 2026-11-04:** FR-50/53 distinguish model proposals and raw
 scanner observations from scoped independent evidence, and require conformant
@@ -74,7 +77,7 @@ The application performs static analysis of Java Servlet/JSP source code. It doe
 - Hosted push infrastructure and email delivery
 - Automatic code remediation
 - Dynamic application security testing (DAST)
-- Hosted deployment, PyPI/GHCR publishing, detached scans, moving version tags
+- Hosted deployment, PyPI publishing, automated GHCR publishing, detached scans, moving version tags
 - Scanning of non-Java source code (except JSP)
 
 ### 1.3 Definitions, Acronyms, and Abbreviations
@@ -666,6 +669,11 @@ returned by the provider can be displayed.
 ### 6.7 Portability
 
 **QR-20 — Platform support.** The Python application shall run on Linux, macOS, and Windows with Python 3.11 or later. Scanner availability may differ by platform; missing scanners shall degrade gracefully per FR-21.
+
+`ci/launch.py setup` shall install the Python environment, web UI bundle, Gitleaks
+and Trivy without administrator rights, using pinned releases verified by SHA-256.
+The application container shall run as a non-root user, keep state in one data
+volume and preserve the localhost binding of QR-11.
 
 Native launches shall discover the application environment relative to the
 executable as well as the caller's directory, with an explicit

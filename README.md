@@ -23,7 +23,10 @@ Separate action: fix proposal -> isolated overlay -> verify private file copies
 
 ## Quickstart
 
-Prerequisites: Python 3.11+, Node 18+ (web UI only). Git is needed for URLs,
+Prerequisites: Python 3.11+, Node 20.19+ or 22.12+ (web UI only).
+`python ci/launch.py setup` installs these and the scanners for you; see
+[One-command launch](#one-command-launch) and [Container](#container).
+Git is needed for URLs,
 commit verification and CI; plain local folders work without it. The DEEP
 profile adds Trivy and Dependency-Check. Semgrep and Gitleaks resolve via `PATH`
 with a `sys.prefix` fallback (`pip install semgrep`, Gitleaks binary next to
@@ -52,9 +55,11 @@ watch the **Live** rail turn green.
 ### One-command launch
 
 `ci/launch.py` installs what is missing, then starts the app. It uses only the
-standard library, so any Python 3.11+ can run it before `.venv` exists.
+standard library, so the system Python can run it before `.venv` exists. On a
+fresh Ubuntu server, use `python3`; no `sudo`, `pip` or `python3-venv` is needed.
 
 ```bash
+python ci/launch.py setup         # install everything, start nothing
 python ci/launch.py               # web UI at http://127.0.0.1:8000/app/
 python ci/launch.py go tui        # Go CLI/TUI; any Go CLI arguments work
 python ci/launch.py cli scan-list # Python CLI
@@ -63,11 +68,71 @@ python ci/launch.py cli scan-list # Python CLI
 On each launch it runs `uv sync --frozen --inexact --extra scanners` (installed
 extras such as `dev` are kept). It runs `npm ci` and `npm run build` when
 `web-ui/` sources are newer than the build. It rebuilds `bin/devsecops-agent-go`
-when Go sources changed, using `go` from `PATH` or `.tools/go`. If Gitleaks is
-missing, it downloads the pinned 8.24.2 release and checks its SHA-256 before
-placing it in the virtualenv's script folder. It needs `uv`, Node 18+ for the
-web UI and a Go SDK only when the Go binary must be rebuilt. It does not install
-Java, SpotBugs, Dependency-Check, CodeQL or the `laya` extra.
+when Go sources changed. Missing Gitleaks 8.24.2 and Trivy 0.76.2 are placed in the
+virtualenv's script folder. uv, Node.js and Go come from `PATH` when usable;
+otherwise uv 0.12.17, Node.js 24.24.0 and, for `go` mode only, Go 1.27.1 are
+unpacked into `.tools/`. Node.js older than 20.19, 21.x and 22.0-22.11 are
+treated as unusable because Vite rejects them. Every download is a pinned release
+checked against its SHA-256. Supported platforms are Linux and macOS on x64 and
+arm64, and Windows on x64.
+
+It does not install Git, Java, SpotBugs, Dependency-Check, CodeQL or the `laya`
+extra. For Dependency-Check, the `full` profile uses the image built by
+`python ci/build_image.py` when Docker is installed, and reports an incomplete
+scan if that image is missing. Without Docker, including inside the container
+below, it uses the OSV fallback, which needs network access.
+
+### Container
+
+The root `Dockerfile` packages the Python CLI/TUI, the web UI, Semgrep,
+native-hunt, Gitleaks, Trivy and Git. It runs as a non-root user (UID 1000).
+
+x86-64 images are published manually to GHCR as `0.3.0` and, with Laya,
+`0.3.0-laya`. While the package is private, first run `docker login ghcr.io` with a
+token that has `read:packages`.
+
+```bash
+docker pull ghcr.io/ppk205/devsecops-agent:0.3.0
+
+# Web UI from the published image, at http://127.0.0.1:8010/app/
+docker run -d --name devsecops --network host -v devsecops:/data \
+  -v /path/to/repos:/scan:ro ghcr.io/ppk205/devsecops-agent:0.3.0 serve --port 8010
+```
+
+To build from source instead:
+
+```bash
+docker build -t devsecops-agent:0.3.0 .
+
+# Scan a folder; reports and the database stay in the "devsecops" volume
+docker run --rm -v devsecops:/data -v /path/to/repo:/scan:ro devsecops-agent:0.3.0 \
+  scan-run --checkout /scan --out /data/artifacts --profile fast \
+  --db-path /data/vulnscan.db --allow-dirty --mode deterministic --no-laya
+
+# Web UI at http://127.0.0.1:8010/app/ with SCAN_DIR mounted at /scan
+PORT=8010 SCAN_DIR=/path/to/repos docker compose up --build
+```
+
+The dashboard only binds to localhost, so Compose uses host networking, and a
+published port (`-p`) does not work. To open it from another machine, use a
+tunnel: `ssh -L 8010:127.0.0.1:8010 user@server`. Git ignores a mounted repository
+owned by a UID other than 1000, so such a scan records `no-revision` instead of the
+commit. Files that UID 1000 cannot read cannot be scanned. Provider profiles and saved
+keys live in the data volume. The image does not contain the Go client, Java,
+SpotBugs, Dependency-Check, CodeQL or Laya.
+
+`ci/laya.Dockerfile` adds the Laya worker with a CPU-only PyTorch on top of that
+image. The model (about 850 MB) is not in the image; it is downloaded on first use
+and kept in the data volume. Fetch it ahead of time with `laya-check`:
+
+```bash
+docker build -t devsecops-agent:0.3.0-laya -f ci/laya.Dockerfile .
+docker run --rm -v devsecops:/data devsecops-agent:0.3.0-laya laya-check --load-model
+```
+
+Give the Laya container at least 3 GB of memory. Laya routing is on by default in
+`scan-run`; pass `--no-laya` to skip it. It stays advisory and never changes a
+finding's status.
 
 The terminal opens in **Workspace**. Choose a checkout and profile, expand
 Advanced options when needed, then press **Ctrl+E** to review and **Ctrl+S** to
