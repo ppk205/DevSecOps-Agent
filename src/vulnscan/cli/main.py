@@ -508,7 +508,11 @@ def laya_check(
         typer.echo("hint: re-run with --load-model to download weights (needs network)")
         return
     try:
-        agent = laya.load(model)
+        from ..decisions.model_worker import _checkpoint
+        from ..decisions.protocol import MODEL_ID, MODEL_REVISION
+
+        root, _ = _checkpoint(model, MODEL_REVISION if model == MODEL_ID else None)
+        agent = laya.load(str(root))
     except Exception as exc:
         typer.echo(f"model_load=failed {type(exc).__name__}: {exc}", err=True)
         raise typer.Exit(code=1) from exc

@@ -48,7 +48,20 @@ def _checkpoint(model_id: str, revision: str | None) -> tuple[Path, str]:
         identity = "sha256:" + digest.hexdigest()
     else:
         hub = importlib.import_module("huggingface_hub")
-        root = Path(hub.snapshot_download(repo_id=model_id, revision=revision))
+        # Same files as laya.load(): the repository also holds two sibling checkpoints
+        # (1.5 GB) that an unfiltered snapshot would download and never use.
+        root = Path(
+            hub.snapshot_download(
+                repo_id=model_id,
+                revision=revision,
+                allow_patterns=[
+                    "rl_agent_config.json",
+                    "model.safetensors",
+                    "tokenizer/*",
+                    "encoder/*",
+                ],
+            )
+        )
         identity = root.name
     return root, identity
 
